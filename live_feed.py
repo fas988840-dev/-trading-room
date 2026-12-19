@@ -24,6 +24,40 @@ import time
 from datetime import datetime, timezone
 from typing import List, Optional
 
+import json
+import urllib.parse
+import urllib.request
+
+try:
+    HERE = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    HERE = os.getcwd()
+
+# ============================================================
+# المفاتيح: تُقرأ من ملف keys.txt بجانب هذا الملف (لا تضعها في الكود ولا ترسلها لأحد)
+# صيغة الملف، سطر لكل مفتاح:
+#   HELIUS_API_KEY=المفتاح
+#   CRYPTOPANIC_TOKEN=المفتاح
+# ============================================================
+
+def load_keys() -> dict:
+    keys = {}
+    path = os.path.join(HERE, "keys.txt")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if "=" in line and not line.strip().startswith("#"):
+                    k, v = line.split("=", 1)
+                    keys[k.strip()] = v.strip()
+    return keys
+
+
+KEYS = load_keys()
+if KEYS.get("HELIUS_API_KEY"):
+    # يجب ضبطه قبل استيراد trading_room لأنه يُقرأ عند الاستيراد
+    os.environ["SOLANA_RPC_URL"] = ("https://mainnet.helius-rpc.com/?api-key="
+                                    + KEYS["HELIUS_API_KEY"])
+
 import trading_room as tr
 from trading_room import ChiefOrchestrator, Notifier, Opportunity, TradingConfig
 
@@ -36,11 +70,6 @@ WATCHLIST = [
     ("SOL", "So11111111111111111111111111111111111111112", "main"),
     ("JUP", "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", "main"),
 ]
-
-try:
-    HERE = os.path.dirname(os.path.abspath(__file__))
-except NameError:
-    HERE = os.getcwd()
 
 PRICE_LOG = os.path.join(HERE, "price_history.csv")
 DECISION_LOG = os.path.join(HERE, "decisions_v2.csv")   # ملف جديد حتى لا يختلف ترتيب الأعمدة
@@ -83,12 +112,38 @@ def log_decision(opp: Opportunity, decision) -> None:
 # بناء الفرصة من بيانات حقيقية (يعيد استخدام دوال trading_room)
 # ============================================================
 
+def fetch_news(symbol: str, limit: int = 10) -> List[tuple]:
+    """أخبار CryptoPanic للعملة: قائمة (العنوان، الوزن من -1 إلى +1) من تصويت المجتمع."""
+    token = KEYS.get("CRYPTOPANIC_TOKEN")
+    if not token:
+        return []
+    q = urllib.parse.urlencode({"auth_token": token, "currencies": symbol, "public": "true"})
+    for base in ("https://cryptopanic.com/api/developer/v2/posts/",
+                 "https://cryptopanic.com/api/v1/posts/"):
+        try:
+            req = urllib.request.Request(base + "?" + q, headers={"User-Agent": "trading-room"})
+            data = json.loads(urllib.request.urlopen(req, timeout=10).read())
+        except Exception:
+            continue
+        news = []
+        for post in (data.get("results") or [])[:limit]:
+            v = post.get("votes") or {}
+            pos = (v.get("positive") or 0) + (v.get("liked") or 0)
+            neg = (v.get("negative") or 0) + (v.get("disliked") or 0) + (v.get("toxic") or 0)
+            weight = (pos - neg) / (pos + neg + 2)       # بلا أصوات = 0 (محايد)
+            news.append((post.get("title", ""), round(weight, 2)))
+        return news
+    print(f"[أخبار] تعذر الاتصال بـ CryptoPanic لـ {symbol}")
+    return []
+
+
 def build_opportunity(symbol: str, mint: str, category: str) -> Optional[Opportunity]:
     opp = tr.fetch_real_opportunity(mint)
     if opp is None:
         return None
     opp.symbol = symbol
     opp.category = category
+    opp.news = fetch_news(symbol)
     return opp
 
 
@@ -100,6 +155,8 @@ def scan_once(room: ChiefOrchestrator) -> None:
     print("=" * 56)
     print("وضع المحاكاة فقط: أسعار حقيقية للقراءة، بدون أي أمر تنفيذ")
     print("وقت التشغيل (UTC):", now_iso())
+    print("Helius:", "مفعّل" if KEYS.get("HELIUS_API_KEY") else "غير مضبوط",
+          "| CryptoPanic:", "مفعّل" if KEYS.get("CRYPTOPANIC_TOKEN") else "غير مضبوط")
     for symbol, mint, category in WATCHLIST:
         opp = build_opportunity(symbol, mint, category)
         if opp is None:
@@ -107,11 +164,11 @@ def scan_once(room: ChiefOrchestrator) -> None:
             continue
         log_price(symbol, opp.price)
         print(f"\n### {symbol} @ {opp.price:.6g} | سيولة ${opp.liquidity_usd:,.0f} | "
-              f"انزلاق {opp.sell_slippage_pct if opp.sell_slippage_pct is not None else '؟'}% | "
+              f"انزلاق {round(opp.sell_slippage_pct, 2) if opp.sell_slippage_pct is not None else '؟'}% | "
               f"top10 {opp.top10_pct if opp.top10_pct is not None else '؟'}%")
         decision = room.evaluate(opp)
         log_decision(opp, decision)
-        print(f"النتيجة: {decision.action} | الدرجة {decision.weighted_score}")
+        print(f"أخبار: {len(opp.news)} | النتيجة: {decision.action} | الدرجة {decision.weighted_score}")
 
 
 def main(argv: List[str]) -> None:
