@@ -157,10 +157,10 @@ class EmergencyStopRegressionTests(unittest.TestCase):
         self.assertEqual(decision.size_sol, 0.0)
         self.assertEqual(room.portfolio.positions, {})
 
-    @patch.object(tr, "emergency_stop_active", return_value=True)
-    def test_existing_paper_position_remains_monitorable_during_stop(self, _stop):
+    def test_existing_paper_position_remains_monitorable_during_stop(self):
         pos = self.engine.open_position(make_opportunity(), 0.01, 1.0)
-        closed = self.engine.on_price("SOL", pos.stop - 0.01)
+        with patch.object(tr, "emergency_stop_active", return_value=True):
+            closed = self.engine.on_price("SOL", pos.stop - 0.01)
         self.assertIsNotNone(closed)
         self.assertEqual(closed.symbol, "SOL")
         self.assertNotIn("SOL", self.portfolio.positions)
