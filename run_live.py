@@ -1,14 +1,15 @@
 """مشغّل التداول الحقيقي (Jupiter + Jito). مقفل افتراضياً.
 
 الاستخدام على جهازك (لا يعمل بدون كل الشروط):
-    export SOLANA_SECRET_KEY=...            # مفتاح Phantom السري base58 (64 بايت)
-    export TRADING_ROOM_LIVE=I_ACCEPT_REAL_LOSSES
     python run_live.py --i-understand --loop 300
+سيسألك عن عبارة التأكيد والمفتاح السري (base58، 64 بايت) تفاعلياً. أو اضبطهما كمتغيرات بيئة:
+    SOLANA_SECRET_KEY و TRADING_ROOM_LIVE=I_ACCEPT_REAL_LOSSES
 
 نصائح قبل أول تشغيل: ابدأ بمحفظة منفصلة فيها مبلغ تقبل خسارته كاملاً.
 الإيقاف الفوري: أنشئ ملف STOP.txt بجانب الملف (يمنع الدخول الجديد).
 """
 
+import getpass
 import os
 import sys
 import time
@@ -37,8 +38,17 @@ def main(argv: List[str]) -> int:
         return 2
     cfg = tr.TradingConfig()
     cfg.paper_mode = False
+
+    # للأجهزة بلا متغيرات بيئة (مثل Python3IDE على iPad): إدخال تفاعلي، لا يُخزَّن ولا يُطبع
+    if os.environ.get("TRADING_ROOM_LIVE") != live_executor.LIVE_ENV_VALUE:
+        typed = input(f"اكتب {live_executor.LIVE_ENV_VALUE} للتأكيد (أي شيء آخر يلغي): ").strip()
+        if typed != live_executor.LIVE_ENV_VALUE:
+            print("أُلغي التشغيل.")
+            return 2
+        os.environ["TRADING_ROOM_LIVE"] = typed
+    secret = os.environ.get("SOLANA_SECRET_KEY") or getpass.getpass("المفتاح السري (لن يظهر): ").strip()
     try:
-        swapper = live_executor.LiveSwapper(cfg)
+        swapper = live_executor.LiveSwapper(cfg, secret)
         swapper.assert_allowed(tr.emergency_stop_active())
     except live_executor.LiveTradingBlocked as exc:
         print(f"الحي محظور: {exc}")
