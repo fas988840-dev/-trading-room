@@ -832,10 +832,10 @@ def _http_json(url: str, payload: Optional[dict] = None, timeout: int = 10) -> O
             if exc.code == 429 and attempt < 3:
                 time.sleep(2 ** (attempt + 1))
                 continue
-            print(f"[بيانات] فشل الطلب {url[:60]}: {exc}")
+            print(f"[بيانات] فشل الطلب {url.split("?")[0]}: {exc}")
             return None
         except Exception as exc:  # noqa: BLE001
-            print(f"[بيانات] فشل الطلب {url[:60]}: {exc}")
+            print(f"[بيانات] فشل الطلب {url.split("?")[0]}: {exc}")
             return None
     return None
 
