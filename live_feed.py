@@ -181,6 +181,17 @@ def scan_once(room: ChiefOrchestrator) -> None:
         print(f"\n### {symbol} @ {opp.price:.6g} | سيولة ${opp.liquidity_usd:,.0f} | "
               f"انزلاق {round(opp.sell_slippage_pct, 2) if opp.sell_slippage_pct is not None else '؟'}% | "
               f"top10 {opp.top10_pct if opp.top10_pct is not None else '؟'}%")
+
+        # لا تفتح مركزاً ثانياً للرمز نفسه، ولا تعاود الدخول في دورة إغلاق المركز.
+        if closed_trade is not None:
+            print(f"[{symbol}] أُغلق مركز المحاكاة في هذه الدورة؛ تم تخطي إعادة الدخول.")
+            continue
+        if symbol in room.portfolio.positions:
+            pos = room.portfolio.positions[symbol]
+            print(f"[{symbol}] مراقبة مركز المحاكاة القائم | الدخول {pos.entry:.8g} | "
+                  f"آخر سعر {pos.last_price:.8g} | الوقف {pos.stop:.8g}")
+            continue
+
         decision = room.evaluate(opp)
         log_decision(opp, decision)
         print(f"أخبار: {len(opp.news)} | النتيجة: {decision.action} | الدرجة {decision.weighted_score}")
