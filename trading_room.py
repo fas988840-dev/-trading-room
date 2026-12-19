@@ -863,7 +863,10 @@ def fetch_mint_info(mint: str) -> Optional[dict]:
 
 
 def fetch_top10_pct(mint: str) -> Optional[float]:
-    """نسبة أعلى 10 حسابات من المعروض. تشمل حساب مجمّع السيولة غالباً، فهي تقدير متحفظ."""
+    """نسبة أعلى 10 حسابات من المعروض. تشمل حساب مجمّع السيولة غالباً، فهي تقدير متحفظ.
+    استعلام ثقيل يرفضه RPC العام كثيراً، لذلك يُتخطى (None) ما لم يُضبط SOLANA_RPC_URL."""
+    if "SOLANA_RPC_URL" not in os.environ:
+        return None
     largest = _rpc("getTokenLargestAccounts", [mint])
     supply = _rpc("getTokenSupply", [mint])
     try:
