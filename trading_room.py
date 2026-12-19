@@ -138,6 +138,7 @@ class Position:
     mint: str = ""                    # للتنفيذ الحقيقي فقط
     token_amount: int = 0             # كمية العملة المشتراة (وحدات صغرى) للتنفيذ الحقيقي
     live: bool = False
+    fee_sol: float = 0.0              # إكرامية Jito المدفوعة (تدخل في الربح/الخسارة المعلنة)
 
     def market_value(self) -> float:
         """القيمة الحالية للهامش بعد احتساب الربح أو الخسارة."""
@@ -578,7 +579,8 @@ class ExecutionEngine:
 
         stop = opp.price * (1 - self.cfg.initial_stop_pct)
         pos = Position(symbol=opp.symbol, entry=opp.price, margin_sol=size_sol,
-                       leverage=leverage, stop=stop, peak=opp.price, last_price=opp.price)
+                       leverage=leverage, stop=stop, peak=opp.price, last_price=opp.price,
+                       fee_sol=tip_sol)
         self.portfolio.cash_sol -= size_sol + tip_sol   # الإكرامية تكلفة ضائعة في المحاكاة
         self.portfolio.positions[opp.symbol] = pos
         self.portfolio.traded_symbols.add(opp.symbol)
@@ -605,7 +607,7 @@ class ExecutionEngine:
         stop = opp.price * (1 - self.cfg.initial_stop_pct)
         pos = Position(symbol=opp.symbol, entry=opp.price, margin_sol=size_sol, leverage=1.0,
                        stop=stop, peak=opp.price, last_price=opp.price,
-                       mint=opp.mint, token_amount=fill.out_amount, live=True)
+                       mint=opp.mint, token_amount=fill.out_amount, live=True, fee_sol=tip_sol)
         self.portfolio.cash_sol -= size_sol + tip_sol
         self.portfolio.positions[opp.symbol] = pos
         self.portfolio.traded_symbols.add(opp.symbol)
@@ -663,15 +665,20 @@ class ExecutionEngine:
         if pos is not None and pos.live:
             # بيع حقيقي أولاً؛ إن فشل تبقى الصفقة مفتوحة ويُرفع الخطأ (لا نفترض الإغلاق)
             self.swapper.sell(pos.mint, pos.token_amount)
+            sell_tip = jito_sender.clamp_tip(self.cfg.jito_tip_lamports) / jito_sender.LAMPORTS_PER_SOL
+            pos.fee_sol += sell_tip
+            self.portfolio.cash_sol -= sell_tip
         pos = self.portfolio.positions.pop(symbol)
         price_ret = (price - pos.entry) / pos.entry
         margin_ret = max(-1.0, price_ret * pos.leverage)     # لا تُخسر أكثر من الهامش
-        pnl_sol = pos.margin_sol * margin_ret
-        self.portfolio.cash_sol += pos.margin_sol + pnl_sol  # يعود الهامش مع الربح أو الخسارة
+        gross_sol = pos.margin_sol * margin_ret
+        self.portfolio.cash_sol += pos.margin_sol + gross_sol  # الإكرامية خُصمت من الرصيد عند الفتح
+        pnl_sol = gross_sol - pos.fee_sol                      # الصافي المعلن بعد الإكرامية
+        net_pct = pnl_sol / pos.margin_sol if pos.margin_sol else 0.0
 
         trade = ClosedTrade(
             symbol=symbol, entry=pos.entry, exit_price=price,
-            pnl_pct=round(margin_ret * 100, 2), pnl_sol=round(pnl_sol, 6),
+            pnl_pct=round(net_pct * 100, 2), pnl_sol=round(pnl_sol, 6),
             leverage=pos.leverage, reason=reason,
         )
         self.portfolio.closed.append(trade)

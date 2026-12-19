@@ -19,6 +19,18 @@ import live_feed
 import trading_room as tr
 
 
+def _balance_sol(swapper) -> float:
+    res = live_executor._http(live_executor.SOLANA_RPC_URL, {
+        "jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [swapper.address]})
+    return res["result"]["value"] / live_executor.LAMPORTS_PER_SOL
+
+
+def _sync_cash(room, swapper) -> None:
+    """يصحّح الرصيد النقدي من الشبكة (الانزلاق والرسوم الفعلية) قبل كل دورة."""
+    invested = sum(p.margin_sol for p in room.portfolio.positions.values() if p.live)
+    room.portfolio.cash_sol = max(0.0, _balance_sol(swapper) - invested)
+
+
 def main(argv: List[str]) -> int:
     if "--i-understand" not in argv:
         print("مرفوض: أضف --i-understand لتأكيد أنك تتداول بأموال حقيقية.")
@@ -33,9 +45,7 @@ def main(argv: List[str]) -> int:
         return 2
 
     # الرصيد الحقيقي من الشبكة بدل القيمة الثابتة في الإعدادات
-    res = live_executor._http(live_executor.SOLANA_RPC_URL, {
-        "jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [swapper.address]})
-    cfg.start_sol = res["result"]["value"] / live_executor.LAMPORTS_PER_SOL
+    cfg.start_sol = _balance_sol(swapper)
 
     notifier = tr.Notifier()
     room = tr.ChiefOrchestrator(cfg, notifier)
@@ -48,6 +58,7 @@ def main(argv: List[str]) -> int:
         interval = max(60, int(argv[argv.index("--loop") + 1]))
     while True:
         try:
+            _sync_cash(room, swapper)
             live_feed.scan_once(room)
         except Exception as exc:  # noqa: BLE001 - لا نُسقط الحلقة؛ المراكز المفتوحة تحتاج مراقبة
             notifier.send(f"[خطأ تنفيذ] {type(exc).__name__}: {exc}")
