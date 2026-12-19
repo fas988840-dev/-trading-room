@@ -925,6 +925,53 @@ def approx_price_history(price: float, change: dict) -> List[float]:
     return hist
 
 
+def fetch_pool_ohlcv(pool_address: str, limit: int = 30) -> Optional[List[float]]:
+    """Fetch validated 5-minute USD close prices from GeckoTerminal for paper analytics.
+
+    Public endpoint is read-only. Missing, stale, or malformed candles fail closed.
+    """
+    if not isinstance(pool_address, str) or not pool_address.strip():
+        return None
+    limit = max(10, min(int(limit), 100))
+    query = urllib.parse.urlencode({
+        "aggregate": 5, "limit": limit, "currency": "usd", "token": "base",
+    })
+    url = (f"https://api.geckoterminal.com/api/v2/networks/solana/"
+           f"pools/{urllib.parse.quote(pool_address, safe='')}/ohlcv/minute?{query}")
+    payload = _http_json(url, timeout=12)
+    try:
+        rows = payload["data"]["attributes"]["ohlcv_list"]
+    except (TypeError, KeyError):
+        return None
+    if not isinstance(rows, list):
+        return None
+
+    candles = []
+    now = time.time()
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        try:
+            ts, open_, high, low, close, volume = (float(value) for value in row[:6])
+        except (TypeError, ValueError):
+            continue
+        values = (ts, open_, high, low, close, volume)
+        if not all(math.isfinite(value) for value in values):
+            continue
+        if (ts <= 0 or ts > now + 60 or open_ <= 0 or high <= 0 or
+                low <= 0 or close <= 0 or volume < 0 or
+                low > min(open_, close) or high < max(open_, close) or low > high):
+            continue
+        candles.append((ts, close))
+
+    candles.sort(key=lambda candle: candle[0])
+    # The timestamp is the candle start; allow three 5-minute intervals for API caching.
+    if not candles or now - candles[-1][0] > 15 * 60:
+        return None
+    closes = [close for _, close in candles[-limit:]]
+    return closes if len(closes) >= 10 else None
+
+
 def fetch_real_opportunity(mint: str, requested_leverage: float = 1.0) -> Optional[Opportunity]:
     """يبني Opportunity من بيانات حية لعملة Solana عبر عنوان الـ mint (أعمق سيولة)."""
     res = _http_json(DEXSCREENER_URL + mint)
@@ -949,6 +996,12 @@ def fetch_real_opportunity(mint: str, requested_leverage: float = 1.0) -> Option
             not math.isfinite(vol_5m) or vol_5m < 0):
         print(f"[بيانات] قيم سعر/سيولة/حجم غير صالحة لـ {mint[:8]}...")
         return None
+    pool_address = pair.get("pairAddress")
+    price_history = fetch_pool_ohlcv(pool_address) if pool_address else None
+    if price_history is None:
+        print(f"[بيانات] شموع OHLCV الحقيقية غير متاحة أو قديمة لـ {mint[:8]}...؛ تم رفض الفرصة")
+        return None
+
     mi = fetch_mint_info(mint)
     if mi is None:
         print(f"[بيانات] تعذر التحقق من صلاحيات {mint[:8]}... تُعامل كغير آمنة")
@@ -960,9 +1013,8 @@ def fetch_real_opportunity(mint: str, requested_leverage: float = 1.0) -> Option
         volume_5m_usd=vol_5m,
         mint_revoked=mi["mint_revoked"], freeze_revoked=mi["freeze_revoked"],
         whale_events=[], news=[],
-        # DexScreener percentage changes are not candle data. Keep the technical
-        # history neutral until a genuine OHLCV source is connected.
-        price_history=[price] * 10,
+        # Genuine, timestamp-validated 5-minute closes from GeckoTerminal.
+        price_history=price_history,
         requested_leverage=requested_leverage,
         top10_pct=fetch_top10_pct(mint),
         sell_slippage_pct=fetch_sell_slippage_pct(mint, price, mi["decimals"]),
