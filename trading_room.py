@@ -1,0 +1,824 @@
+# -*- coding: utf-8 -*-
+"""
+trading_room.py
+غرفة تداول متعددة الوكلاء (Multi-Agent Trading Room)
+
+- يعمل بمكتبات بايثون القياسية فقط (بدون تثبيت أي حزمة).
+- الوضع الافتراضي محاكاة (paper_mode = True)، ولا يرسل أي أمر حقيقي لأي منصة.
+- لا يحتوي الملف على أي مفاتيح خاصة أو كلمات سر أو عبارات استرداد للمحفظة.
+- مفتاح إيقاف طارئ: إنشاء ملف STOP.txt بجانب هذا الملف يمنع أي دخول جديد، وحذفه يستأنف العمل.
+- بيانات السوق هنا تجريبية. لربط بيانات حقيقية استبدل build_demo_opportunities().
+- هذا الملف تعليمي وتجريبي، وليس نصيحة استثمارية.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+
+# ============================================================
+# 1) الإعدادات
+# ============================================================
+
+@dataclass
+class TradingConfig:
+    """كل القيم القابلة للتعديل في مكان واحد."""
+
+    # --- وضع التشغيل ---
+    paper_mode: bool = True               # True = محاكاة فقط (الافتراضي)
+
+    # --- المحفظة (Phantom - شبكة Solana) ---
+    network: str = "Solana"
+    start_sol: float = 0.31284             # الرصيد الحالي بعملة SOL
+    gas_reserve_sol: float = 0.10         # احتياطي الرسوم: لا يُلمس أبداً
+    sol_price_usd: float = 57.9           # تقدير لسعر SOL، حدّثه يدوياً
+
+    # --- توزيع رأس المال ---
+    max_meme_alloc: float = 0.12          # 12% من المتاح كحد أقصى لصفقة الميم
+    max_main_alloc: float = 0.20          # 20% من المتاح كحد أقصى للأصول الرئيسية
+    min_trade_sol: float = 0.01           # أصغر صفقة مسموحة
+
+    # --- الرافعة المالية ---
+    max_leverage_meme: float = 1.0        # ممنوعة تماماً على عملات الميم
+    max_leverage_main: float = 2.0        # حد أقصى منخفض للأصول الرئيسية
+    leverage_size_haircut: float = 0.50   # عند وجود رافعة يُخفَّض الحجم 50%
+
+    # --- الأمان والمخاطر ---
+    min_liquidity_usd: float = 50_000.0
+    max_open_positions: int = 3
+    daily_loss_limit_pct: float = 0.10    # إيقاف التداول عند خسارة 10% في اليوم
+
+    # --- فلتر الحجم/السيولة (حجم 5 دقائق ÷ السيولة) ---
+    hot_vol_liq_ratio: float = 1.0        # فوق هذه النسبة تبدأ عقوبة الدرجة
+    max_vol_liq_ratio: float = 3.0        # فوقها يُرفض الميم (احتمال تداول وهمي أو ضخ)
+
+    # --- إدارة الصفقة ---
+    initial_stop_pct: float = 0.08        # وقف خسارة أولي: 8%
+    breakeven_trigger_pct: float = 0.15   # عند ربح 15% ينتقل الوقف إلى نقطة الدخول
+    trail_pct: float = 0.10               # الوقف المتحرك: 10% أسفل أعلى قمة
+
+    # --- قرار الغرفة ---
+    entry_threshold: float = 65.0         # الحد الأدنى للدرجة المرجحة للدخول
+    weights: Dict[str, float] = field(default_factory=lambda: {
+        "whale": 0.15,
+        "meme": 0.20,
+        "news": 0.15,
+        "technical": 0.20,
+        "leverage": 0.05,
+        "portfolio": 0.05,
+        "risk": 0.20,
+    })
+
+
+# ============================================================
+# 2) هياكل البيانات
+# ============================================================
+
+@dataclass
+class Opportunity:
+    """بيانات فرصة تداول، تُمرَّر لكل الوكلاء."""
+    symbol: str
+    category: str                     # "meme" أو "main"
+    price: float                      # سعر الدخول المقترح
+    liquidity_usd: float
+    volume_5m_usd: float
+    mint_revoked: bool                # هل أُلغيت صلاحية الإصدار Mint Authority؟
+    freeze_revoked: bool              # هل أُلغيت صلاحية التجميد Freeze Authority؟
+    whale_events: List[dict]          # {"wallet", "action": buy/sell, "sol", "smart", "early"}
+    news: List[Tuple[str, float]]     # (عنوان الخبر، وزنه من -1 إلى +1)
+    price_history: List[float]        # أسعار سابقة (10 قيم على الأقل)
+    requested_leverage: float = 1.0
+
+
+@dataclass
+class AgentReport:
+    """تقرير موحد يرسله كل وكيل إلى المدير العام."""
+    agent: str
+    verdict: str                      # PASS / WARN / FAIL
+    score: float                      # من 0 إلى 100
+    reasons: List[str] = field(default_factory=list)
+    data: dict = field(default_factory=dict)
+    veto: bool = False                # فيتو: يلغي الصفقة فوراً
+
+
+@dataclass
+class Position:
+    """صفقة مفتوحة."""
+    symbol: str
+    entry: float
+    margin_sol: float                 # الهامش المستثمر بعملة SOL
+    leverage: float
+    stop: float                       # سعر الوقف الحالي
+    peak: float                       # أعلى سعر وصلت إليه الصفقة
+    last_price: float
+    breakeven: bool = False           # هل تم تأمين الصفقة؟
+
+    def market_value(self) -> float:
+        """القيمة الحالية للهامش بعد احتساب الربح أو الخسارة."""
+        ret = (self.last_price - self.entry) / self.entry * self.leverage
+        return max(0.0, self.margin_sol * (1 + ret))
+
+
+@dataclass
+class ClosedTrade:
+    """سجل صفقة مغلقة."""
+    symbol: str
+    entry: float
+    exit_price: float
+    pnl_pct: float                    # الربح أو الخسارة بالنسبة المئوية (بعد الرافعة)
+    pnl_sol: float                    # الربح أو الخسارة بعملة SOL
+    leverage: float
+    reason: str
+
+    def pnl_usd(self, sol_price_usd: float) -> float:
+        """تحويل الربح إلى دولار تقريبي."""
+        return self.pnl_sol * sol_price_usd
+
+
+@dataclass
+class Decision:
+    """قرار المدير العام النهائي لكل فرصة."""
+    symbol: str
+    action: str                       # ENTER أو IGNORE
+    weighted_score: float
+    reason: str
+    size_sol: float
+    leverage: float
+    reports: List[AgentReport] = field(default_factory=list)
+
+
+# ============================================================
+# 3) دوال مساعدة
+# ============================================================
+
+def clamp(value: float, low: float, high: float) -> float:
+    """يحصر القيمة بين حدين."""
+    return max(low, min(high, value))
+
+
+def verdict_from_score(score: float) -> str:
+    """يحوّل الدرجة إلى تقييم نصي."""
+    if score >= 60:
+        return "PASS"
+    if score >= 40:
+        return "WARN"
+    return "FAIL"
+
+
+def make_report(agent: str, score: float, reasons: List[str],
+                data: Optional[dict] = None, veto: bool = False) -> AgentReport:
+    """دالة مساعدة لإنشاء تقرير موحد."""
+    score = round(clamp(score, 0.0, 100.0), 1)
+    verdict = "FAIL" if veto else verdict_from_score(score)
+    return AgentReport(agent=agent, verdict=verdict, score=score,
+                       reasons=list(reasons), data=dict(data or {}), veto=veto)
+
+
+def security_problems(opp: Opportunity, cfg: TradingConfig) -> List[str]:
+    """فلتر الأمان الصارم لعملات الميم. يُرجع قائمة المشاكل، والقائمة الفارغة تعني آمن."""
+    problems = []
+    if opp.liquidity_usd < cfg.min_liquidity_usd:
+        problems.append(f"سيولة ${opp.liquidity_usd:,.0f} أقل من الحد ${cfg.min_liquidity_usd:,.0f}")
+    if not opp.mint_revoked:
+        problems.append("صلاحية Mint Authority لم تُلغَ (يمكن إصدار عملات جديدة)")
+    if not opp.freeze_revoked:
+        problems.append("صلاحية Freeze Authority لم تُلغَ (يمكن تجميد المحافظ)")
+    ratio = opp.volume_5m_usd / max(opp.liquidity_usd, 1.0)
+    if ratio > cfg.max_vol_liq_ratio:
+        problems.append(
+            f"حجم 5 دقائق {ratio:.1f} ضعف السيولة (الحد {cfg.max_vol_liq_ratio:.1f}): احتمال تداول وهمي أو ضخ"
+        )
+    return problems
+
+
+STOP_FILE_NAME = "STOP.txt"
+
+
+def emergency_stop_active() -> bool:
+    """مفتاح الإيقاف الطارئ: وجود ملف STOP.txt بجانب هذا السكربت يمنع أي دخول جديد.
+    أنشئ الملف (فارغاً) لإيقاف الغرفة، واحذفه لاستئنافها. وقف الخسارة للصفقات المفتوحة يعمل كالمعتاد."""
+    try:
+        base = os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        base = os.getcwd()
+    return os.path.exists(os.path.join(base, STOP_FILE_NAME))
+
+
+# ============================================================
+# 4) المحفظة
+# ============================================================
+
+class Portfolio:
+    """إدارة رصيد المحفظة والصفقات المفتوحة والمغلقة."""
+
+    def __init__(self, cfg: TradingConfig):
+        self.cfg = cfg
+        self.cash_sol = cfg.start_sol               # الرصيد الكلي (يشمل الاحتياطي)
+        self.positions: Dict[str, Position] = {}
+        self.closed: List[ClosedTrade] = []
+        self.traded_symbols: set = set()            # لمنع تكرار الصفقات في الجلسة
+        self.day_start_equity = self.equity()
+
+    def available_sol(self) -> float:
+        """المتاح للتداول = الرصيد الكلي - احتياطي الرسوم."""
+        return max(0.0, self.cash_sol - self.cfg.gas_reserve_sol)
+
+    def equity(self) -> float:
+        """القيمة الإجمالية = النقد + القيمة الحالية للصفقات المفتوحة."""
+        return self.cash_sol + sum(p.market_value() for p in self.positions.values())
+
+    def daily_pnl_pct(self) -> float:
+        """نسبة الربح أو الخسارة اليومية."""
+        if self.day_start_equity <= 0:
+            return 0.0
+        return (self.equity() - self.day_start_equity) / self.day_start_equity
+
+
+# ============================================================
+# 5) التنبيهات (الطرفية دائماً، و Telegram إن كان مضبوطاً)
+# ============================================================
+
+def send_telegram(token: str, chat_id: str, text: str) -> bool:
+    """يرسل رسالة عبر Telegram Bot. لا يوقف البرنامج عند الفشل."""
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
+    try:
+        with urllib.request.urlopen(url, data=data, timeout=10) as resp:
+            return resp.getcode() == 200
+    except Exception as exc:
+        print(f"[Telegram] تعذّر الإرسال: {exc}")
+        return False
+
+
+class Notifier:
+    """ينشر كل تنبيه في الطرفية، ويرسله إلى Telegram إذا كانت المتغيرات مضبوطة."""
+
+    def __init__(self):
+        self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        self.chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+    @property
+    def telegram_enabled(self) -> bool:
+        return bool(self.token and self.chat_id)
+
+    def send(self, text: str) -> bool:
+        print(text)
+        if not self.telegram_enabled:
+            return False
+        return send_telegram(self.token, self.chat_id, text)
+
+
+# ============================================================
+# 6) الوكلاء (1 إلى 7)
+# ============================================================
+
+class Agent:
+    """الصنف الأساسي لكل وكيل يمنح درجة."""
+
+    name = "Agent"
+
+    def __init__(self, cfg: TradingConfig):
+        self.cfg = cfg
+
+    def analyze(self, opp: Opportunity, ctx: dict) -> AgentReport:
+        raise NotImplementedError
+
+
+class WhaleTracker(Agent):
+    """الوكيل 1: متابعة الحيتان والمحافظ الذكية ودخولها المبكر."""
+
+    name = "Whale & Smart Money"
+
+    def analyze(self, opp: Opportunity, ctx: dict) -> AgentReport:
+        buys = sum(e["sol"] for e in opp.whale_events if e["action"] == "buy")
+        sells = sum(e["sol"] for e in opp.whale_events if e["action"] == "sell")
+        smart_early = sum(
+            1 for e in opp.whale_events
+            if e["action"] == "buy" and e.get("smart") and e.get("early")
+        )
+        total = buys + sells
+        if total == 0:
+            return make_report(self.name, 40, ["لا توجد نشاطات حيتان مسجلة"])
+
+        net = (buys - sells) / total                      # من -1 إلى +1
+        score = 50 + 35 * net + 5 * min(smart_early, 3)   # محافظ ذكية مبكرة ترفع الدرجة
+        reasons = [
+            f"شراء {buys:.2f} SOL مقابل بيع {sells:.2f} SOL",
+            f"محافظ ذكية دخلت مبكراً: {smart_early}",
+        ]
+        return make_report(self.name, score, reasons,
+                           {"buys_sol": buys, "sells_sol": sells, "smart_early": smart_early})
+
+
+class MemeScanner(Agent):
+    """الوكيل 2: فحص عملات الميم والزخم، مع فلتر أمان صارم."""
+
+    name = "Meme & Momentum"
+
+    def analyze(self, opp: Opportunity, ctx: dict) -> AgentReport:
+        ratio = opp.volume_5m_usd / max(opp.liquidity_usd, 1.0)   # نسبة حجم/سيولة
+        data = {"vol_liq_ratio": round(ratio, 3)}
+
+        if opp.category == "meme":
+            problems = security_problems(opp, self.cfg)
+            if problems:
+                return make_report(self.name, 0, ["فشل فلتر الأمان:"] + problems, data)
+
+        if ratio <= 0.5:
+            score = ratio * 200                          # نسبة 0.5 تعطي 100
+            note = f"نسبة الحجم/السيولة {ratio:.2f}"
+        elif ratio <= self.cfg.hot_vol_liq_ratio:
+            score = 100.0
+            note = f"نسبة الحجم/السيولة {ratio:.2f}"
+        else:                                            # مرتفعة جداً: تنزل الدرجة إلى 0 عند الحد الأقصى
+            span = max(self.cfg.max_vol_liq_ratio - self.cfg.hot_vol_liq_ratio, 1e-9)
+            score = clamp(100 * (1 - (ratio - self.cfg.hot_vol_liq_ratio) / span), 0.0, 100.0)
+            note = f"نسبة الحجم/السيولة {ratio:.2f} مرتفعة جداً (احتمال تداول وهمي)"
+        return make_report(self.name, score, [note], data)
+
+
+class NewsSentiment(Agent):
+    """الوكيل 3: درجة المشاعر من -100 إلى +100، مع عقوبة للأخبار السلبية الحرجة."""
+
+    name = "News & Sentiment"
+    CRITICAL_WORDS = ("exploit", "hack", "rug", "scam", "drain", "delist", "lawsuit")
+
+    def analyze(self, opp: Opportunity, ctx: dict) -> AgentReport:
+        if not opp.news:
+            return make_report(self.name, 50, ["لا توجد أخبار"], {"sentiment": 0})
+
+        raw = sum(w for _, w in opp.news) / len(opp.news) * 100   # من -100 إلى +100
+        reasons = []
+
+        critical = [t for t, _ in opp.news
+                    if any(k in t.lower() for k in self.CRITICAL_WORDS)]
+        if critical:
+            raw -= 40                                             # عقوبة الأخبار الحرجة
+            reasons.append(f"أخبار سلبية حرجة: {len(critical)}")
+
+        sentiment = round(clamp(raw, -100, 100), 1)
+        score = (sentiment + 100) / 2                             # تحويل إلى 0..100 للترجيح
+        reasons.insert(0, f"درجة المشاعر: {sentiment:+.1f} من 100")
+        return make_report(self.name, score, reasons, {"sentiment": sentiment})
+
+
+class TechnicalAnalyst(Agent):
+    """الوكيل 4: جودة نقطة الدخول، الزخم، والدعم والمقاومة."""
+
+    name = "Technical & Quant"
+
+    def analyze(self, opp: Opportunity, ctx: dict) -> AgentReport:
+        h = opp.price_history
+        if len(h) < 10:
+            return make_report(self.name, 50, ["بيانات تاريخية غير كافية (أقل من 10)"])
+
+        last = h[-1]
+        sma5 = sum(h[-5:]) / 5
+        sma10 = sum(h[-10:]) / 10
+        momentum = (last - h[-5]) / h[-5]                 # زخم آخر 5 فترات
+        support = min(h[-10:])
+        resistance = max(h[-10:])
+        dist_support = (last - support) / support         # البعد عن الدعم
+        rsi = self._rsi(h[-11:])
+
+        score = 50.0
+        reasons = []
+        if last > sma5 > sma10:
+            score += 15
+            reasons.append("السعر فوق المتوسطين (اتجاه صاعد)")
+        score += clamp(momentum * 200, -20, 20)
+        reasons.append(f"زخم 5 فترات {momentum * 100:+.1f}%")
+        if dist_support > 0.20:
+            score -= 15
+            reasons.append(f"سعر ممتد {dist_support * 100:.0f}% فوق الدعم (دخول متأخر)")
+        elif dist_support < 0.05:
+            score += 10
+            reasons.append("نقطة دخول قريبة من الدعم")
+        if rsi > 80:
+            score -= 10
+            reasons.append(f"RSI {rsi:.0f} في منطقة تشبع شرائي")
+
+        data = {"sma5": sma5, "sma10": sma10, "support": support,
+                "resistance": resistance, "rsi": round(rsi, 1)}
+        return make_report(self.name, score, reasons, data)
+
+    @staticmethod
+    def _rsi(prices: List[float]) -> float:
+        """مؤشر القوة النسبية المبسط."""
+        changes = [b - a for a, b in zip(prices, prices[1:])]
+        gains = sum(c for c in changes if c > 0) / len(changes)
+        losses = -sum(c for c in changes if c < 0) / len(changes)
+        if losses == 0:
+            return 100.0
+        rs = gains / losses
+        return 100 - 100 / (1 + rs)
+
+
+class LeverageController(Agent):
+    """الوكيل 5: يمنع الرافعة على الميم، ويحدد سقفاً منخفضاً للأصول الرئيسية."""
+
+    name = "Leverage & Perps"
+
+    def analyze(self, opp: Opportunity, ctx: dict) -> AgentReport:
+        cap = self.cfg.max_leverage_meme if opp.category == "meme" else self.cfg.max_leverage_main
+        requested = max(1.0, opp.requested_leverage)
+        allowed = min(requested, cap)
+        ctx["leverage"] = allowed                         # يقرؤها وكيل التوزيع لتخفيض الحجم
+
+        reasons = [f"طلب {requested:.1f}x - السقف {cap:.1f}x - المعتمد {allowed:.1f}x"]
+        if allowed < requested:
+            reasons.append("تم خفض الرافعة تلقائياً")
+        score = 100.0 if allowed == requested else 50.0
+        return make_report(self.name, score, reasons, {"allowed_leverage": allowed})
+
+
+class PortfolioAllocator(Agent):
+    """الوكيل 6: يوزع المتاح بعد خصم احتياطي الرسوم."""
+
+    name = "Portfolio Allocator"
+
+    def analyze(self, opp: Opportunity, ctx: dict) -> AgentReport:
+        portfolio: Portfolio = ctx["portfolio"]
+        available = portfolio.available_sol()
+        pct = self.cfg.max_meme_alloc if opp.category == "meme" else self.cfg.max_main_alloc
+        size = available * pct
+
+        reasons = [
+            f"المتاح {available:.6f} SOL بعد احتياطي {self.cfg.gas_reserve_sol:.2f}",
+            f"سقف الصفقة {pct * 100:.0f}% = {size:.6f} SOL",
+        ]
+        if ctx.get("leverage", 1.0) > 1.0:
+            size *= (1 - self.cfg.leverage_size_haircut)
+            reasons.append(f"تخفيض الحجم {self.cfg.leverage_size_haircut * 100:.0f}% بسبب الرافعة")
+
+        size = min(round(size, 6), available)            # لا يتجاوز المتاح أبداً حتى مع التقريب
+        ctx["size_sol"] = size
+        score = 100.0 if size >= self.cfg.min_trade_sol else 30.0
+        return make_report(self.name, score, reasons,
+                           {"size_sol": size, "available_sol": round(available, 6)})
+
+
+class RiskGuardian(Agent):
+    """الوكيل 7: الحدود الصارمة. يرفض أي صفقة مكررة أو غير آمنة أو صغيرة جداً."""
+
+    name = "Risk & Guardrails"
+
+    def analyze(self, opp: Opportunity, ctx: dict) -> AgentReport:
+        portfolio: Portfolio = ctx["portfolio"]
+        cfg = self.cfg
+        blocks = []
+
+        if portfolio.daily_pnl_pct() <= -cfg.daily_loss_limit_pct:
+            blocks.append(f"بلغت الخسارة اليومية حد {cfg.daily_loss_limit_pct * 100:.0f}% والتداول موقوف")
+        if opp.symbol in portfolio.positions or opp.symbol in portfolio.traded_symbols:
+            blocks.append("صفقة مكررة لنفس العملة")
+        if len(portfolio.positions) >= cfg.max_open_positions:
+            blocks.append(f"بلغ عدد الصفقات المفتوحة الحد ({cfg.max_open_positions})")
+        if ctx.get("size_sol", 0.0) < cfg.min_trade_sol:
+            blocks.append(f"حجم الصفقة أصغر من الحد الأدنى {cfg.min_trade_sol} SOL")
+        if opp.category == "meme":
+            blocks.extend(security_problems(opp, cfg))
+
+        if blocks:
+            return make_report(self.name, 0, ["مرفوضة: " + b for b in blocks],
+                               {"blocked": True}, veto=True)
+
+        invested = sum(p.margin_sol for p in portfolio.positions.values())
+        exposure = invested / max(portfolio.equity(), 1e-9)
+        score = max(40.0, 100 - exposure * 100)
+        return make_report(self.name, score,
+                           [f"الحدود سليمة - التعرض الحالي {exposure * 100:.0f}%"],
+                           {"blocked": False})
+
+
+# ============================================================
+# 7) وكيل التنفيذ (الوكيل 8)
+# ============================================================
+
+class ExecutionEngine:
+    """الوكيل 8: فتح الصفقات، الوقف الأولي، التأمين (Breakeven)، والوقف المتحرك."""
+
+    name = "Execution & Trailing Stop"
+
+    def __init__(self, cfg: TradingConfig, portfolio: Portfolio, notifier: Notifier):
+        self.cfg = cfg
+        self.portfolio = portfolio
+        self.notifier = notifier
+
+    def open_position(self, opp: Opportunity, size_sol: float, leverage: float) -> Position:
+        """يفتح صفقة. في هذا الملف تكون محاكاة فقط."""
+        if not self.cfg.paper_mode:
+            raise RuntimeError("التنفيذ الحقيقي غير مفعّل في هذا الملف، ولا يُسمح بالتداول الحي هنا.")
+
+        if emergency_stop_active():
+            raise RuntimeError("إيقاف طارئ: وُجد ملف STOP.txt، لا دخول جديد.")
+        available = self.portfolio.available_sol()
+        if size_sol <= 0 or size_sol > available + 1e-9:
+            raise RuntimeError(
+                f"حجم الصفقة {size_sol:.6f} SOL يتجاوز المتاح {available:.6f} SOL "
+                f"(احتياطي الرسوم {self.cfg.gas_reserve_sol:.2f} SOL محمي)."
+            )
+
+        stop = opp.price * (1 - self.cfg.initial_stop_pct)
+        pos = Position(symbol=opp.symbol, entry=opp.price, margin_sol=size_sol,
+                       leverage=leverage, stop=stop, peak=opp.price, last_price=opp.price)
+        self.portfolio.cash_sol -= size_sol
+        self.portfolio.positions[opp.symbol] = pos
+        self.portfolio.traded_symbols.add(opp.symbol)
+        self.notifier.send(
+            f"[فتح صفقة - محاكاة] {opp.symbol} | دخول {opp.price:.8f} | "
+            f"حجم {size_sol:.6f} SOL | رافعة {leverage:.1f}x | وقف أولي {stop:.8f}"
+        )
+        return pos
+
+    def on_price(self, symbol: str, price: float) -> Optional[ClosedTrade]:
+        """يُستدعى مع كل تحديث للسعر. يُرجع الصفقة المغلقة إن أُغلقت."""
+        pos = self.portfolio.positions.get(symbol)
+        if pos is None:
+            return None
+
+        cfg = self.cfg
+        pos.last_price = price
+        pos.peak = max(pos.peak, price)
+        gain = (price - pos.entry) / pos.entry
+
+        # 1) التأمين: عند ربح 15% لا يقل الوقف عن نقطة الدخول
+        if not pos.breakeven and gain >= cfg.breakeven_trigger_pct:
+            pos.breakeven = True
+            self.notifier.send(
+                f"[تأمين] {symbol} وصل +{gain * 100:.1f}% - الوقف لا يقل عن نقطة الدخول"
+            )
+
+        # 2) الوقف المتحرك: يتبع أعلى قمة بعد التأمين، ولا يتراجع أبداً
+        if pos.breakeven:
+            trailing = pos.peak * (1 - cfg.trail_pct)
+            pos.stop = max(pos.stop, pos.entry, trailing)
+
+        # 3) فحص الخروج
+        if pos.leverage > 1 and gain * pos.leverage <= -0.9:
+            return self.close_position(symbol, price, "تصفية قريبة (رافعة)")
+        if price <= pos.stop:
+            reason = "وقف متحرك" if pos.breakeven else "وقف خسارة أولي"
+            return self.close_position(symbol, price, reason)
+        return None
+
+    def close_position(self, symbol: str, price: float, reason: str) -> ClosedTrade:
+        """يغلق الصفقة ويحسب الربح أو الخسارة."""
+        pos = self.portfolio.positions.pop(symbol)
+        price_ret = (price - pos.entry) / pos.entry
+        margin_ret = max(-1.0, price_ret * pos.leverage)     # لا تُخسر أكثر من الهامش
+        pnl_sol = pos.margin_sol * margin_ret
+        self.portfolio.cash_sol += pos.margin_sol + pnl_sol  # يعود الهامش مع الربح أو الخسارة
+
+        trade = ClosedTrade(
+            symbol=symbol, entry=pos.entry, exit_price=price,
+            pnl_pct=round(margin_ret * 100, 2), pnl_sol=round(pnl_sol, 6),
+            leverage=pos.leverage, reason=reason,
+        )
+        self.portfolio.closed.append(trade)
+        self.notifier.send(
+            f"[إغلاق] {symbol} | {trade.pnl_pct:+.2f}% | {trade.pnl_sol:+.6f} SOL | {reason}"
+        )
+        return trade
+
+
+# ============================================================
+# 8) المدير العام للغرفة (الوكيل 9)
+# ============================================================
+
+class ChiefOrchestrator:
+    """الوكيل 9: المدير العام. يجمع التقارير بأوزان مرجّحة ويتخذ القرار النهائي."""
+
+    name = "Chief Orchestrator"
+
+    def __init__(self, cfg: TradingConfig, notifier: Notifier):
+        self.cfg = cfg
+        self.notifier = notifier
+        self.portfolio = Portfolio(cfg)
+        self.executor = ExecutionEngine(cfg, self.portfolio, notifier)
+
+        # الوكلاء السبعة الذين يمنحون درجات، بالترتيب داخل غرفة النقاش
+        self.pipeline = [
+            ("whale", WhaleTracker(cfg)),
+            ("meme", MemeScanner(cfg)),
+            ("news", NewsSentiment(cfg)),
+            ("technical", TechnicalAnalyst(cfg)),
+            ("leverage", LeverageController(cfg)),
+            ("portfolio", PortfolioAllocator(cfg)),
+            ("risk", RiskGuardian(cfg)),
+        ]
+
+    def evaluate(self, opp: Opportunity) -> Decision:
+        """يشغّل كل الوكلاء ثم يتخذ القرار: دخول أو تجاهل."""
+        if emergency_stop_active():
+            reason = "إيقاف طارئ: ملف STOP.txt موجود"
+            self.notifier.send(f"[إيقاف طارئ] {opp.symbol}: تجاهل - {reason}")
+            return Decision(symbol=opp.symbol, action="IGNORE", weighted_score=0.0,
+                            reason=reason, size_sol=0.0, leverage=1.0)
+
+        ctx = {"portfolio": self.portfolio, "leverage": 1.0, "size_sol": 0.0}
+
+        scored = []
+        for key, agent in self.pipeline:
+            scored.append((key, agent.analyze(opp, ctx)))
+
+        total_weight = sum(self.cfg.weights.values())
+        weighted = sum(self.cfg.weights[k] * rep.score for k, rep in scored) / total_weight
+        vetoes = [rep for _, rep in scored if rep.veto]
+
+        if vetoes:
+            action, reason = "IGNORE", "فيتو - " + vetoes[0].reasons[0]
+        elif weighted >= self.cfg.entry_threshold:
+            action, reason = "ENTER", "الدرجة المرجحة تجاوزت الحد وبدون فيتو"
+        else:
+            action, reason = "IGNORE", "الدرجة المرجحة أقل من الحد"
+
+        decision = Decision(
+            symbol=opp.symbol, action=action, weighted_score=round(weighted, 1),
+            reason=reason, size_sol=ctx["size_sol"], leverage=ctx["leverage"],
+            reports=[rep for _, rep in scored],
+        )
+        self._print_debate(opp, scored, decision)
+
+        if action == "ENTER":
+            self.executor.open_position(opp, decision.size_sol, decision.leverage)
+
+        label = "دخول" if action == "ENTER" else "تجاهل"
+        self.notifier.send(f"[قرار الغرفة] {opp.symbol}: {label} - {reason}")
+        return decision
+
+    def _print_debate(self, opp: Opportunity, scored: list, decision: Decision) -> None:
+        """يطبع ملخص غرفة النقاش لكل فرصة."""
+        print("=" * 60)
+        print(f"غرفة النقاش: {opp.symbol} ({opp.category}) | سعر الدخول {opp.price:.8f}")
+        print("-" * 60)
+        for _, rep in scored:
+            print(f"{rep.agent:<22}{rep.score:>6.1f}  {rep.verdict}")
+            for line in rep.reasons:
+                print(f"      - {line}")
+        print("-" * 60)
+        print(f"الدرجة المرجحة: {decision.weighted_score:.1f} / 100 (الحد {self.cfg.entry_threshold:.0f})")
+        print(f"القرار النهائي: {decision.action} - {decision.reason}")
+        audit = {
+            "symbol": opp.symbol,
+            "action": decision.action,
+            "score": decision.weighted_score,
+            "agents": {k: rep.score for k, rep in scored},
+        }
+        print("سجل JSON:", json.dumps(audit, ensure_ascii=False))
+        print("=" * 60)
+
+
+# ============================================================
+# 9) طباعة الملخصات
+# ============================================================
+
+def print_portfolio(title: str, portfolio: Portfolio, cfg: TradingConfig) -> None:
+    """يطبع ملخص المحفظة."""
+    equity = portfolio.equity()
+    print("-" * 60)
+    print(f"ملخص المحفظة - {title} ({cfg.network})")
+    print(f"الرصيد النقدي الكلي : {portfolio.cash_sol:.6f} SOL (~${portfolio.cash_sol * cfg.sol_price_usd:.2f})")
+    print(f"احتياطي الرسوم      : {cfg.gas_reserve_sol:.6f} SOL (محمي)")
+    print(f"المتاح للتداول      : {portfolio.available_sol():.6f} SOL")
+    print(f"صفقات مفتوحة        : {len(portfolio.positions)}")
+    print(f"القيمة الإجمالية    : {equity:.6f} SOL (~${equity * cfg.sol_price_usd:.2f})")
+    print("-" * 60)
+
+
+def print_closed_trades(portfolio: Portfolio, cfg: TradingConfig) -> None:
+    """يطبع سجل الصفقات المغلقة وإجمالي النتيجة."""
+    print("--- سجل الصفقات المغلقة ---")
+    if not portfolio.closed:
+        print("لا توجد صفقات مغلقة بعد")
+        return
+
+    total_sol = 0.0
+    for t in portfolio.closed:
+        total_sol += t.pnl_sol
+        print(f"{t.symbol}: دخول {t.entry:.8f} | خروج {t.exit_price:.8f}")
+        print(f"   النسبة {t.pnl_pct:+.2f}% | {t.pnl_sol:+.6f} SOL "
+              f"(~{t.pnl_usd(cfg.sol_price_usd):+.2f} USD) | {t.reason}")
+    print(f"إجمالي الربح/الخسارة: {total_sol:+.6f} SOL (~{total_sol * cfg.sol_price_usd:+.2f} USD)")
+
+
+# ============================================================
+# 10) بيانات تجريبية ومحاكاة حركة السعر
+# ============================================================
+
+def build_demo_opportunities() -> List[Opportunity]:
+    """فرصتان تجريبيتان: عملة ميم آمنة، وعملة ميم عالية المخاطر."""
+    safe_meme = Opportunity(
+        symbol="SAFE-MEME", category="meme", price=0.000120,
+        liquidity_usd=180_000, volume_5m_usd=60_000,
+        mint_revoked=True, freeze_revoked=True,
+        whale_events=[
+            {"wallet": "W1", "action": "buy", "sol": 12.0, "smart": True, "early": True},
+            {"wallet": "W2", "action": "buy", "sol": 6.5, "smart": True, "early": False},
+            {"wallet": "W3", "action": "sell", "sol": 1.2, "smart": False, "early": False},
+        ],
+        news=[
+            ("Community launch on X with 50k followers", 0.6),
+            ("Listed on a new DEX aggregator", 0.4),
+            ("Minor volume spike reported", 0.1),
+        ],
+        price_history=[0.000110, 0.000108, 0.000112, 0.000115, 0.000109,
+                       0.000114, 0.000117, 0.000116, 0.000118, 0.000120],
+        requested_leverage=1.0,
+    )
+
+    risky_meme = Opportunity(
+        symbol="RISK-MEME", category="meme", price=0.0000030,
+        liquidity_usd=9_000, volume_5m_usd=25_000,
+        mint_revoked=False, freeze_revoked=False,
+        whale_events=[
+            {"wallet": "W9", "action": "sell", "sol": 30.0, "smart": False, "early": True},
+        ],
+        news=[
+            ("Dev wallet suspected of rug pull by analysts", -0.9),
+            ("Contract exploit warning circulating on Telegram", -0.7),
+        ],
+        price_history=[0.0000042, 0.0000039, 0.0000036, 0.0000031, 0.0000028,
+                       0.0000025, 0.0000022, 0.0000020, 0.0000019, 0.0000030],
+        requested_leverage=3.0,   # سيُرفض ويُخفض إلى 1.0x تلقائياً
+    )
+    return [safe_meme, risky_meme]
+
+
+def build_wash_volume_demo() -> Opportunity:
+    """ميم سليمة ظاهرياً، لكن حجم 5 دقائق يعادل أكثر من 3 أضعاف السيولة (مؤشر تداول وهمي)."""
+    return Opportunity(
+        symbol="WASH-MEME", category="meme", price=0.000050,
+        liquidity_usd=60_000, volume_5m_usd=200_000,
+        mint_revoked=True, freeze_revoked=True,
+        whale_events=[
+            {"wallet": "W5", "action": "buy", "sol": 8.0, "smart": True, "early": True},
+        ],
+        news=[("Trending on social media", 0.5)],
+        price_history=[0.000040, 0.000041, 0.000042, 0.000043, 0.000044,
+                       0.000045, 0.000046, 0.000047, 0.000049, 0.000050],
+        requested_leverage=1.0,
+    )
+
+
+# نسب تغير السعر من سعر الدخول في كل تحديث (محاكاة)
+DEMO_PRICE_PATHS = {
+    "SAFE-MEME": [0.03, 0.08, 0.12, 0.18, 0.25, 0.21, 0.14, 0.12],
+}
+
+
+def simulate_price_moves(room: ChiefOrchestrator, opp: Opportunity, returns: List[float]) -> Optional[ClosedTrade]:
+    """يحرك السعر خطوة بخطوة ويترك وكيل التنفيذ يدير الوقف."""
+    print(f"--- محاكاة حركة السعر لـ {opp.symbol} ---")
+    for ret in returns:
+        price = opp.price * (1 + ret)
+        print(f"سعر {price:.8f} ({ret * 100:+.1f}% من الدخول)")
+        trade = room.executor.on_price(opp.symbol, price)
+        if trade is not None:
+            return trade
+
+    pos = room.portfolio.positions.get(opp.symbol)
+    if pos is not None:
+        print(f"الصفقة ما زالت مفتوحة | وقف حالي {pos.stop:.8f}")
+    return None
+
+
+# ============================================================
+# 11) التشغيل التجريبي
+# ============================================================
+
+if __name__ == "__main__":
+    cfg = TradingConfig()
+    notifier = Notifier()
+    room = ChiefOrchestrator(cfg, notifier)
+
+    print("=" * 60)
+    print("غرفة التداول متعددة الوكلاء - وضع المحاكاة" if cfg.paper_mode else "تحذير: الوضع الحي")
+    print(f"Telegram: {'مفعّل' if notifier.telegram_enabled else 'معطّل (الطباعة فقط)'}")
+    print(f"الإيقاف الطارئ: {'مفعّل - لا دخول جديد' if emergency_stop_active() else 'غير مفعّل'}")
+    print_portfolio("قبل التداول", room.portfolio, cfg)
+
+    safe_meme, risky_meme = build_demo_opportunities()
+
+    # الاختبار 1: عملة ميم آمنة، تُفتح وتُدار بالوقف المتحرك
+    print("\n### الاختبار 1: عملة ميم آمنة")
+    d1 = room.evaluate(safe_meme)
+    if d1.action == "ENTER":
+        simulate_price_moves(room, safe_meme, DEMO_PRICE_PATHS[safe_meme.symbol])
+
+    # الاختبار 2: عملة ميم عالية المخاطر، يجب أن يرفضها وكيل المخاطر
+    print("\n### الاختبار 2: عملة ميم عالية المخاطر")
+    room.evaluate(risky_meme)
+
+    # الاختبار 3: حجم تداول مشبوه (أكثر من 3 أضعاف السيولة)، يجب أن يرفضه فلتر الأمان
+    print("\n### الاختبار 3: حجم تداول مشبوه")
+    room.evaluate(build_wash_volume_demo())
+
+    print()
+    print_portfolio("بعد التداول", room.portfolio, cfg)
+    print_closed_trades(room.portfolio, cfg)
