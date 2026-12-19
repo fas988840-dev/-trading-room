@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -93,6 +94,11 @@ class Opportunity:
     news: List[Tuple[str, float]]     # (عنوان الخبر، وزنه من -1 إلى +1)
     price_history: List[float]        # أسعار سابقة (10 قيم على الأقل)
     requested_leverage: float = 1.0
+    # حقول من بيانات حقيقية (None = غير معروف، وغير المعروف يُعامل بحذر)
+    top10_pct: Optional[float] = None          # نسبة أعلى 10 حاملين من المعروض
+    sell_slippage_pct: Optional[float] = None  # انزلاق بيع 500 دولار (Jupiter)
+    risky_extensions: List[str] = field(default_factory=list)  # امتدادات Token-2022 الخطرة
+    data_source: str = "demo"                  # "demo" أو "live"
 
 
 @dataclass
@@ -193,6 +199,13 @@ def security_problems(opp: Opportunity, cfg: TradingConfig) -> List[str]:
         problems.append(
             f"حجم 5 دقائق {ratio:.1f} ضعف السيولة (الحد {cfg.max_vol_liq_ratio:.1f}): احتمال تداول وهمي أو ضخ"
         )
+    # فحوص البيانات الحقيقية (تُتخطى في البيانات التجريبية لأنها None)
+    if opp.risky_extensions:
+        problems.append("امتدادات Token-2022 خطرة: " + ", ".join(opp.risky_extensions))
+    if opp.top10_pct is not None and opp.top10_pct > 40.0:
+        problems.append(f"أعلى 10 حاملين يملكون {opp.top10_pct:.0f}% من المعروض (الحد 40%)")
+    if opp.sell_slippage_pct is not None and opp.sell_slippage_pct > 10.0:
+        problems.append(f"انزلاق بيع 500 دولار {opp.sell_slippage_pct:.1f}% (الحد 10%)")
     return problems
 
 
@@ -789,10 +802,167 @@ def simulate_price_moves(room: ChiefOrchestrator, opp: Opportunity, returns: Lis
 
 
 # ============================================================
+# 10-ب) بيانات حقيقية (قراءة فقط، بدون أي مفاتيح)
+# ============================================================
+# المصادر (من محادثاتنا السابقة): DexScreener للسعر والسيولة والحجم،
+# Solana RPC لصلاحيات Mint/Freeze وامتدادات Token-2022 وتركّز الحاملين،
+# Jupiter لمحاكاة بيع 500 دولار (الانزلاق الحقيقي).
+# الحيتان والأخبار تحتاج Helius/GMGN ومفتاحاً، فتبقى فارغة هنا.
+# هذا القسم لا ينفّذ أي أمر شراء أو بيع. تحقق من توثيق كل منصة لأن الـ endpoints تتغير.
+
+DEXSCREENER_URL = "https://api.dexscreener.com/latest/dex/tokens/"
+JUPITER_QUOTE_URL = "https://lite-api.jup.ag/swap/v1/quote"
+USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
+DANGEROUS_EXTENSIONS = {"permanentDelegate", "transferFeeConfig", "transferHook"}
+
+
+def _http_json(url: str, payload: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
+    """طلب JSON بسيط. يُرجع None عند أي فشل."""
+    try:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            url, data=data,
+            headers={"Content-Type": "application/json", "User-Agent": "trading-room/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[بيانات] فشل الطلب {url[:60]}: {exc}")
+        return None
+
+
+def _rpc(method: str, params: list) -> Optional[dict]:
+    time.sleep(0.5)  # تخفيف خطأ 429 على RPC العام
+    res =_http_json(SOLANA_RPC_URL, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    return (res or {}).get("result")
+
+
+def fetch_mint_info(mint: str) -> Optional[dict]:
+    """صلاحيات Mint/Freeze والامتدادات الخطرة والخانات العشرية. None إن تعذر التحقق."""
+    result = _rpc("getAccountInfo", [mint, {"encoding": "jsonParsed"}])
+    try:
+        info = result["value"]["data"]["parsed"]["info"]
+    except (TypeError, KeyError):
+        return None
+    exts = {e.get("extension") for e in info.get("extensions", []) if isinstance(e, dict)}
+    return {
+        "mint_revoked": info.get("mintAuthority") is None,
+        "freeze_revoked": info.get("freezeAuthority") is None,
+        "decimals": int(info.get("decimals", 0)),
+        "risky_extensions": sorted(exts & DANGEROUS_EXTENSIONS),
+    }
+
+
+def fetch_top10_pct(mint: str) -> Optional[float]:
+    """نسبة أعلى 10 حسابات من المعروض. تشمل حساب مجمّع السيولة غالباً، فهي تقدير متحفظ."""
+    largest = _rpc("getTokenLargestAccounts", [mint])
+    supply = _rpc("getTokenSupply", [mint])
+    try:
+        total = float(supply["value"]["uiAmount"])
+        top = sum(float(a.get("uiAmount") or 0) for a in largest["value"][:10])
+        return top / total * 100.0 if total > 0 else None
+    except (TypeError, KeyError):
+        return None
+
+
+def fetch_sell_slippage_pct(mint: str, price: float, decimals: int, usd: float = 500.0) -> Optional[float]:
+    """يحاكي بيع usd دولار عبر Jupiter ويُرجع الانزلاق % مقابل السعر المعلن."""
+    if price <= 0:
+        return None
+    amount = int(usd / price * (10 ** decimals))
+    q = urllib.parse.urlencode({"inputMint": mint, "outputMint": USDC_MINT,
+                                "amount": amount, "slippageBps": 50})
+    res = _http_json(f"{JUPITER_QUOTE_URL}?{q}")
+    try:
+        out_usd = int(res["outAmount"]) / 1e6
+        return max(0.0, (1 - out_usd / usd) * 100.0)
+    except (TypeError, KeyError, ValueError):
+        return None
+
+
+def approx_price_history(price: float, change: dict) -> List[float]:
+    """تقريب 10 نقاط سعرية من نسب التغير (24س، 6س، 1س، 5د). تقريبي وليس شموعاً حقيقية."""
+    anchors = []  # (ساعات قبل الآن، السعر)
+    for key, hours in (("h24", 24.0), ("h6", 6.0), ("h1", 1.0), ("m5", 5 / 60)):
+        pct = change.get(key)
+        if pct is not None and pct > -99.0:
+            anchors.append((hours, price / (1 + pct / 100.0)))
+    anchors.append((0.0, price))
+    anchors.sort(reverse=True)
+    if len(anchors) < 2:
+        return [price] * 10
+    hist = []
+    for i in range(10):
+        t = anchors[0][0] * (1 - i / 9)
+        for (h1, p1), (h2, p2) in zip(anchors, anchors[1:]):
+            if h2 <= t <= h1:
+                w = 0.0 if h1 == h2 else (h1 - t) / (h1 - h2)
+                hist.append(p1 + (p2 - p1) * w)
+                break
+        else:
+            hist.append(price)
+    return hist
+
+
+def fetch_real_opportunity(mint: str, requested_leverage: float = 1.0) -> Optional[Opportunity]:
+    """يبني Opportunity من بيانات حية لعملة Solana عبر عنوان الـ mint (أعمق سيولة)."""
+    res = _http_json(DEXSCREENER_URL + mint)
+    pairs = [p for p in (res or {}).get("pairs") or [] if p.get("chainId") == "solana"]
+    if not pairs:
+        print(f"[بيانات] لا توجد أزواج Solana للعنوان {mint[:8]}...")
+        return None
+    pair = max(pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0))
+    price = float(pair.get("priceUsd") or 0)
+    if price <= 0:
+        return None
+    mi = fetch_mint_info(mint)
+    if mi is None:
+        print(f"[بيانات] تعذر التحقق من صلاحيات {mint[:8]}... تُعامل كغير آمنة")
+        mi = {"mint_revoked": False, "freeze_revoked": False, "decimals": 6, "risky_extensions": []}
+    vol = pair.get("volume") or {}
+    vol_5m = float(vol.get("m5") or (float(vol.get("h1") or 0) / 12.0))  # بديل تقريبي
+    return Opportunity(
+        symbol=(pair.get("baseToken") or {}).get("symbol", mint[:6]),
+        category="meme", price=price,
+        liquidity_usd=float((pair.get("liquidity") or {}).get("usd") or 0),
+        volume_5m_usd=vol_5m,
+        mint_revoked=mi["mint_revoked"], freeze_revoked=mi["freeze_revoked"],
+        whale_events=[], news=[],
+        price_history=approx_price_history(price, pair.get("priceChange") or {}),
+        requested_leverage=requested_leverage,
+        top10_pct=fetch_top10_pct(mint),
+        sell_slippage_pct=fetch_sell_slippage_pct(mint, price, mi["decimals"]),
+        risky_extensions=mi["risky_extensions"],
+        data_source="live",
+    )
+
+
+def run_live_scan(mints: List[str]) -> None:
+    """يقيّم عملات حقيقية بالبيانات الحية. يبقى paper_mode ولا يُرسل أي أمر."""
+    cfg = TradingConfig()
+    cfg.paper_mode = True  # مفروض دائماً هنا
+    room = ChiefOrchestrator(cfg, Notifier())
+    print_portfolio("قبل الفحص", room.portfolio, cfg)
+    for mint in mints:
+        opp = fetch_real_opportunity(mint)
+        if opp is None:
+            continue
+        print(f"\n### {opp.symbol} | سيولة ${opp.liquidity_usd:,.0f} | سعر {opp.price:.8f} | "
+              f"top10 {opp.top10_pct if opp.top10_pct is not None else '؟'}% | "
+              f"انزلاق {opp.sell_slippage_pct if opp.sell_slippage_pct is not None else '؟'}%")
+        room.evaluate(opp)
+    print_portfolio("بعد الفحص", room.portfolio, cfg)
+
+
+# ============================================================
 # 11) التشغيل التجريبي
 # ============================================================
 
 if __name__ == "__main__":
+    import sys
+    if len(sys.argv) > 2 and sys.argv[1] == "--live":
+        run_live_scan(sys.argv[2:])   # python trading_room.py --live MINT1 MINT2
+        sys.exit(0)
     cfg = TradingConfig()
     notifier = Notifier()
     room = ChiefOrchestrator(cfg, notifier)
