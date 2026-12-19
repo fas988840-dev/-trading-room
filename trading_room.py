@@ -14,6 +14,7 @@ trading_room.py
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import urllib.error
@@ -552,6 +553,14 @@ class ExecutionEngine:
 
     def on_price(self, symbol: str, price: float) -> Optional[ClosedTrade]:
         """يُستدعى مع كل تحديث للسعر. يُرجع الصفقة المغلقة إن أُغلقت."""
+        # Reject malformed feed ticks; never let NaN/inf/zero trigger or corrupt a stop.
+        try:
+            price = float(price)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(price) or price <= 0:
+            return None
+
         pos = self.portfolio.positions.get(symbol)
         if pos is None:
             return None
@@ -924,23 +933,36 @@ def fetch_real_opportunity(mint: str, requested_leverage: float = 1.0) -> Option
         print(f"[بيانات] لا توجد أزواج Solana للعنوان {mint[:8]}...")
         return None
     pair = max(pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0))
-    price = float(pair.get("priceUsd") or 0)
-    if price <= 0:
+    try:
+        price = float(pair.get("priceUsd"))
+        liquidity_usd = float((pair.get("liquidity") or {}).get("usd"))
+        volume = pair.get("volume") or {}
+        # A missing m5 field is missing data, not permission to invent a 5m value from h1.
+        if "m5" not in volume or volume.get("m5") is None:
+            print(f"[بيانات] حجم 5 دقائق غير متاح لـ {mint[:8]}...؛ تم رفض الفرصة")
+            return None
+        vol_5m = float(volume["m5"])
+    except (TypeError, ValueError):
+        return None
+    if (not math.isfinite(price) or price <= 0 or
+            not math.isfinite(liquidity_usd) or liquidity_usd < 0 or
+            not math.isfinite(vol_5m) or vol_5m < 0):
+        print(f"[بيانات] قيم سعر/سيولة/حجم غير صالحة لـ {mint[:8]}...")
         return None
     mi = fetch_mint_info(mint)
     if mi is None:
         print(f"[بيانات] تعذر التحقق من صلاحيات {mint[:8]}... تُعامل كغير آمنة")
         mi = {"mint_revoked": False, "freeze_revoked": False, "decimals": 6, "risky_extensions": []}
-    vol = pair.get("volume") or {}
-    vol_5m = float(vol.get("m5") or (float(vol.get("h1") or 0) / 12.0))  # بديل تقريبي
     return Opportunity(
         symbol=(pair.get("baseToken") or {}).get("symbol", mint[:6]),
         category="meme", price=price,
-        liquidity_usd=float((pair.get("liquidity") or {}).get("usd") or 0),
+        liquidity_usd=liquidity_usd,
         volume_5m_usd=vol_5m,
         mint_revoked=mi["mint_revoked"], freeze_revoked=mi["freeze_revoked"],
         whale_events=[], news=[],
-        price_history=approx_price_history(price, pair.get("priceChange") or {}),
+        # DexScreener percentage changes are not candle data. Keep the technical
+        # history neutral until a genuine OHLCV source is connected.
+        price_history=[price] * 10,
         requested_leverage=requested_leverage,
         top10_pct=fetch_top10_pct(mint),
         sell_slippage_pct=fetch_sell_slippage_pct(mint, price, mi["decimals"]),
