@@ -23,6 +23,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+import jito_sender
+
 
 # ============================================================
 # 1) الإعدادات
@@ -45,6 +47,9 @@ class TradingConfig:
     max_meme_alloc: float = 0.12          # 12% من المتاح كحد أقصى لصفقة الميم
     max_main_alloc: float = 0.20          # 20% من المتاح كحد أقصى للأصول الرئيسية
     min_trade_sol: float = 0.01           # أصغر صفقة مسموحة
+
+    # --- Jito (محاكاة فقط؛ الحد الأدنى للإكرامية 1000 lamports) ---
+    jito_tip_lamports: int = 10_000       # إكرامية Jito المفترضة لكل صفقة (0.00001 SOL)
 
     # --- الرافعة المالية ---
     max_leverage_meme: float = 1.0        # ممنوعة تماماً على عملات الميم
@@ -553,21 +558,25 @@ class ExecutionEngine:
         if emergency_stop_active():
             raise RuntimeError("إيقاف طارئ: وُجد ملف STOP.txt، لا دخول جديد.")
         available = self.portfolio.available_sol()
-        if size_sol <= 0 or size_sol > available + 1e-9:
+        tip_lamports = jito_sender.clamp_tip(self.cfg.jito_tip_lamports)
+        tip_sol = tip_lamports / jito_sender.LAMPORTS_PER_SOL
+        if size_sol <= 0 or size_sol + tip_sol > available + 1e-9:
             raise RuntimeError(
-                f"حجم الصفقة {size_sol:.6f} SOL يتجاوز المتاح {available:.6f} SOL "
+                f"حجم الصفقة {size_sol:.6f} SOL + إكرامية Jito {tip_sol:.6f} SOL "
+                f"يتجاوز المتاح {available:.6f} SOL "
                 f"(احتياطي الرسوم {self.cfg.gas_reserve_sol:.2f} SOL محمي)."
             )
 
         stop = opp.price * (1 - self.cfg.initial_stop_pct)
         pos = Position(symbol=opp.symbol, entry=opp.price, margin_sol=size_sol,
                        leverage=leverage, stop=stop, peak=opp.price, last_price=opp.price)
-        self.portfolio.cash_sol -= size_sol
+        self.portfolio.cash_sol -= size_sol + tip_sol   # الإكرامية تكلفة ضائعة في المحاكاة
         self.portfolio.positions[opp.symbol] = pos
         self.portfolio.traded_symbols.add(opp.symbol)
         self.notifier.send(
             f"[فتح صفقة - محاكاة] {opp.symbol} | دخول {opp.price:.8f} | "
-            f"حجم {size_sol:.6f} SOL | رافعة {leverage:.1f}x | وقف أولي {stop:.8f}"
+            f"حجم {size_sol:.6f} SOL | رافعة {leverage:.1f}x | وقف أولي {stop:.8f} | "
+            f"إكرامية Jito {tip_lamports} lamports (محاكاة، لا إرسال)"
         )
         return pos
 
