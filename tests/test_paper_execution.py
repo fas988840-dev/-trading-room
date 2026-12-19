@@ -62,6 +62,16 @@ class PaperExecutionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.engine.open_position(make_opportunity(), 0.01, 1.0)
 
+    def test_invalid_price_ticks_are_ignored_without_mutating_position(self):
+        pos = self.engine.open_position(make_opportunity(), 0.01, 1.0)
+        original_stop = pos.stop
+        for bad_price in (0, -1, float("nan"), float("inf"), None, "bad"):
+            self.assertIsNone(self.engine.on_price("SOL", bad_price))
+        self.assertIn("SOL", self.portfolio.positions)
+        self.assertEqual(pos.last_price, 100.0)
+        self.assertEqual(pos.stop, original_stop)
+        self.assertEqual(self.portfolio.closed, [])
+
     def test_price_for_unknown_position_is_ignored(self):
         self.assertIsNone(self.engine.on_price("UNKNOWN", 100.0))
         self.assertEqual(self.portfolio.closed, [])
