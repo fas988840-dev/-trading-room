@@ -163,6 +163,9 @@ def scan_once(room: ChiefOrchestrator) -> None:
             print(f"[{symbol}] تعذر جلب البيانات")
             continue
         log_price(symbol, opp.price)
+        closed_trade = room.executor.on_price(symbol, opp.price)
+        if closed_trade is not None:
+            print(f"[إغلاق ورقي مسجل] {symbol} | {closed_trade.pnl_pct:+.2f}% | {closed_trade.reason}")
         print(f"\n### {symbol} @ {opp.price:.6g} | سيولة ${opp.liquidity_usd:,.0f} | "
               f"انزلاق {round(opp.sell_slippage_pct, 2) if opp.sell_slippage_pct is not None else '؟'}% | "
               f"top10 {opp.top10_pct if opp.top10_pct is not None else '؟'}%")
