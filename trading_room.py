@@ -188,8 +188,17 @@ def make_report(agent: str, score: float, reasons: List[str],
 
 
 def security_problems(opp: Opportunity, cfg: TradingConfig) -> List[str]:
-    """فلتر الأمان الصارم لعملات الميم. يُرجع قائمة المشاكل، والقائمة الفارغة تعني آمن."""
+    """فلتر أمان موحد لكل التصنيفات؛ التصنيف لا يعفي من فحوص السلامة."""
     problems = []
+    for label, value in (("السعر", opp.price), ("السيولة", opp.liquidity_usd),
+                         ("حجم 5 دقائق", opp.volume_5m_usd)):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            problems.append(f"بيانات غير صالحة: {label} = {value!r}")
+    if problems:
+        return problems
+    if opp.price <= 0:
+        problems.append("بيانات غير صالحة: السعر صفر")
     if opp.liquidity_usd < cfg.min_liquidity_usd:
         problems.append(f"سيولة ${opp.liquidity_usd:,.0f} أقل من الحد ${cfg.min_liquidity_usd:,.0f}")
     if not opp.mint_revoked:
@@ -310,18 +319,31 @@ class WhaleTracker(Agent):
     name = "Whale & Smart Money"
 
     def analyze(self, opp: Opportunity, ctx: dict) -> AgentReport:
-        buys = sum(e["sol"] for e in opp.whale_events if e["action"] == "buy")
-        sells = sum(e["sol"] for e in opp.whale_events if e["action"] == "sell")
+        # أحداث proxy ليست صفقات حيتان مؤكدة؛ لا تدخل في الحساب أو الدرجة.
+        # تُعرض كمعلومة فقط. الأحداث الفعلية الواردة عبر whale_events هي وحدها المحتسبة.
+        actual_events = [e for e in opp.whale_events if not e.get("proxy")]
+        proxy_events = [e for e in opp.whale_events if e.get("proxy")]
+        buys = sum(e["sol"] for e in actual_events if e.get("action") == "buy")
+        sells = sum(e["sol"] for e in actual_events if e.get("action") == "sell")
         smart_early = sum(
-            1 for e in opp.whale_events
-            if e["action"] == "buy" and e.get("smart") and e.get("early")
+            1 for e in actual_events
+            if e.get("action") == "buy" and e.get("smart") and e.get("early")
         )
         total = buys + sells
         if total == 0:
-            return make_report(self.name, 40, ["لا توجد نشاطات حيتان مسجلة"])
+            reasons = ["لا توجد أحداث شراء/بيع فعلية مؤكدة من whale_feed"]
+            data = {}
+            if proxy_events:
+                change = proxy_events[0].get("change_pct", 0.0)
+                reasons.append(
+                    f"معلومة proxy فقط: تغيّر الحيازة {change:+.2f}%؛ "
+                    "لا تُعامل كشراء أو بيع"
+                )
+                data["proxy_change_pct"] = change
+            return make_report(self.name, 40, reasons, data)
 
-        net = (buys - sells) / total                      # من -1 إلى +1
-        score = 50 + 35 * net + 5 * min(smart_early, 3)   # محافظ ذكية مبكرة ترفع الدرجة
+        net = (buys - sells) / total
+        score = 50 + 35 * net + 5 * min(smart_early, 3)
         reasons = [
             f"شراء {buys:.2f} SOL مقابل بيع {sells:.2f} SOL",
             f"محافظ ذكية دخلت مبكراً: {smart_early}",
@@ -339,10 +361,9 @@ class MemeScanner(Agent):
         ratio = opp.volume_5m_usd / max(opp.liquidity_usd, 1.0)   # نسبة حجم/سيولة
         data = {"vol_liq_ratio": round(ratio, 3)}
 
-        if opp.category == "meme":
-            problems = security_problems(opp, self.cfg)
-            if problems:
-                return make_report(self.name, 0, ["فشل فلتر الأمان:"] + problems, data)
+        problems = security_problems(opp, self.cfg)
+        if problems:
+            return make_report(self.name, 0, ["فشل فلتر الأمان:"] + problems, data)
 
         if ratio <= 0.5:
             score = ratio * 200                          # نسبة 0.5 تعطي 100
@@ -496,8 +517,7 @@ class RiskGuardian(Agent):
             blocks.append(f"بلغ عدد الصفقات المفتوحة الحد ({cfg.max_open_positions})")
         if ctx.get("size_sol", 0.0) < cfg.min_trade_sol:
             blocks.append(f"حجم الصفقة أصغر من الحد الأدنى {cfg.min_trade_sol} SOL")
-        if opp.category == "meme":
-            blocks.extend(security_problems(opp, cfg))
+        blocks.extend(security_problems(opp, cfg))
 
         if blocks:
             return make_report(self.name, 0, ["مرفوضة: " + b for b in blocks],
@@ -663,7 +683,9 @@ class ChiefOrchestrator:
 
         decision = Decision(
             symbol=opp.symbol, action=action, weighted_score=round(weighted, 1),
-            reason=reason, size_sol=ctx["size_sol"], leverage=ctx["leverage"],
+            reason=reason,
+            size_sol=ctx["size_sol"] if action == "ENTER" else 0.0,
+            leverage=ctx["leverage"] if action == "ENTER" else 1.0,
             reports=[rep for _, rep in scored],
         )
         self._print_debate(opp, scored, decision)
