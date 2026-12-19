@@ -10,6 +10,7 @@
 """
 
 import getpass
+import warnings
 import os
 import sys
 import time
@@ -18,6 +19,18 @@ from typing import List
 import live_executor
 import live_feed
 import trading_room as tr
+
+
+def _hidden_input(prompt: str) -> str:
+    """إدخال مخفي؛ إن تعذّر إخفاء الحروف (بيئة بلا TTY) نرفض بدل أن يظهر المفتاح."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt).strip()
+        except getpass.GetPassWarning:
+            print("تعذّر إخفاء الإدخال في هذه البيئة؛ لن أطلب المفتاح هنا. "
+                  "اضبط SOLANA_SECRET_KEY كمتغير بيئة بدلاً من ذلك.")
+            return ""
 
 
 def _balance_sol(swapper) -> float:
@@ -46,7 +59,9 @@ def main(argv: List[str]) -> int:
             print("أُلغي التشغيل.")
             return 2
         os.environ["TRADING_ROOM_LIVE"] = typed
-    secret = os.environ.get("SOLANA_SECRET_KEY") or getpass.getpass("المفتاح السري (لن يظهر): ").strip()
+    secret = os.environ.get("SOLANA_SECRET_KEY") or _hidden_input("المفتاح السري (لن يظهر): ")
+    if not secret:
+        return 2
     try:
         swapper = live_executor.LiveSwapper(cfg, secret)
         swapper.assert_allowed(tr.emergency_stop_active())
@@ -56,6 +71,7 @@ def main(argv: List[str]) -> int:
 
     # الرصيد الحقيقي من الشبكة بدل القيمة الثابتة في الإعدادات
     cfg.start_sol = _balance_sol(swapper)
+    live_feed.CLOSED_LOG = os.path.join(live_feed.HERE, "closed_trades_live.csv")  # سجل حي منفصل عن المحاكاة
 
     notifier = tr.Notifier()
     room = tr.ChiefOrchestrator(cfg, notifier)
@@ -75,8 +91,8 @@ def main(argv: List[str]) -> int:
             live_feed.scan_once(room)
         except Exception as exc:  # noqa: BLE001 - لا نُسقط الحلقة؛ المراكز المفتوحة تحتاج مراقبة
             notifier.send(f"[خطأ تنفيذ] {type(exc).__name__}: {exc}")
-        if "--loop" not in argv:
-            return 0
+        if "--loop" not in argv and not any(p.live for p in room.portfolio.positions.values()):
+            return 0   # دورة واحدة فقط إن لم يبقَ مركز حي؛ وإلا نستمر بمراقبة الوقف
         if tr.emergency_stop_active() and not room.portfolio.positions:
             print("إيقاف طارئ ولا مراكز مفتوحة.")
             return 0
