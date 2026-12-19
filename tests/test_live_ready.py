@@ -1,0 +1,102 @@
+import base64
+import os
+import unittest
+from unittest.mock import MagicMock, patch
+
+import live_executor as le
+import solana_signer as ss
+import trading_room as tr
+from test_paper_execution import make_opportunity
+
+
+class SignerTests(unittest.TestCase):
+    def test_rfc8032_vector_1(self):
+        seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        self.assertEqual(ss.public_key(seed).hex(),
+                         "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        self.assertEqual(ss.sign(seed, b"").hex(),
+                         "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555f"
+                         "b8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+
+    def test_base58_roundtrip(self):
+        data = b"\x00\x00hello solana"
+        self.assertEqual(ss.b58decode(ss.b58encode(data)), data)
+
+    def _tx(self, payer_pub):
+        msg = bytes([1, 0, 1]) + bytes([1]) + payer_pub + b"\x00" * 40
+        return base64.b64encode(bytes([1]) + b"\0" * 64 + msg).decode()
+
+    def test_signs_only_own_fee_payer(self):
+        seed = b"\x07" * 32
+        pub = ss.public_key(seed)
+        addr = ss.b58encode(pub)
+        signed = base64.b64decode(ss.sign_transaction_b64(self._tx(pub), seed, addr))
+        self.assertEqual(signed[1:65], ss.sign(seed, signed[65:]))
+        with self.assertRaises(ValueError):
+            ss.sign_transaction_b64(self._tx(b"\x09" * 32), seed, addr)
+
+
+class LiveGateTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = tr.TradingConfig()
+        seed = b"\x05" * 32
+        self.secret = ss.b58encode(seed + ss.public_key(seed))
+
+    def test_blocked_when_paper_mode_or_env_missing(self):
+        sw = le.LiveSwapper(self.cfg, self.secret)
+        with self.assertRaises(le.LiveTradingBlocked):
+            sw.assert_allowed(False)                       # paper_mode=True
+        self.cfg.paper_mode = False
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(le.LiveTradingBlocked):
+                sw.assert_allowed(False)                   # no env flag
+
+    def test_blocked_by_stop_file_and_size_cap(self):
+        self.cfg.paper_mode = False
+        sw = le.LiveSwapper(self.cfg, self.secret)
+        with patch.dict(os.environ, {"TRADING_ROOM_LIVE": le.LIVE_ENV_VALUE}):
+            with self.assertRaises(le.LiveTradingBlocked):
+                sw.assert_allowed(True)
+            with self.assertRaises(le.LiveTradingBlocked):
+                sw.assert_allowed(False, self.cfg.live_max_trade_sol + 0.01)
+            sw.assert_allowed(False, 0.01)                 # يمر
+
+    def test_engine_live_open_and_sell_on_close(self):
+        self.cfg.paper_mode = False
+        portfolio = tr.Portfolio(self.cfg)
+        engine = tr.ExecutionEngine(self.cfg, portfolio, tr.Notifier())
+        with self.assertRaises(RuntimeError):              # بدون swapper
+            engine.open_position(make_opportunity(), 0.01, 1.0)
+        swapper = MagicMock()
+        swapper.buy.return_value = le.FillResult("SIG", 10_000_000, 555)
+        engine.enable_live(swapper)
+        opp = make_opportunity()
+        opp.mint = "MINT"
+        with patch.object(tr, "emergency_stop_active", return_value=False):
+            with self.assertRaises(RuntimeError):
+                engine.open_position(opp, 0.01, 2.0)       # رافعة مرفوضة
+            pos = engine.open_position(opp, 0.01, 1.0)
+        self.assertTrue(pos.live)
+        self.assertEqual(pos.token_amount, 555)
+        engine.close_position("SOL", 90.0, "test")
+        swapper.sell.assert_called_once_with("MINT", 555)
+
+    def test_failed_live_sell_keeps_position_open(self):
+        self.cfg.paper_mode = False
+        portfolio = tr.Portfolio(self.cfg)
+        engine = tr.ExecutionEngine(self.cfg, portfolio, tr.Notifier())
+        swapper = MagicMock()
+        swapper.buy.return_value = le.FillResult("SIG", 1, 5)
+        swapper.sell.side_effect = RuntimeError("fail")
+        engine.enable_live(swapper)
+        opp = make_opportunity()
+        opp.mint = "MINT"
+        with patch.object(tr, "emergency_stop_active", return_value=False):
+            engine.open_position(opp, 0.01, 1.0)
+        with self.assertRaises(RuntimeError):
+            engine.close_position("SOL", 90.0, "test")
+        self.assertIn("SOL", portfolio.positions)
+
+
+if __name__ == "__main__":
+    unittest.main()
