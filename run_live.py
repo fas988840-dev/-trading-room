@@ -1,0 +1,63 @@
+"""مشغّل التداول الحقيقي (Jupiter + Jito). مقفل افتراضياً.
+
+الاستخدام على جهازك (لا يعمل بدون كل الشروط):
+    export SOLANA_SECRET_KEY=...            # مفتاح Phantom السري base58 (64 بايت)
+    export TRADING_ROOM_LIVE=I_ACCEPT_REAL_LOSSES
+    python run_live.py --i-understand --loop 300
+
+نصائح قبل أول تشغيل: ابدأ بمحفظة منفصلة فيها مبلغ تقبل خسارته كاملاً.
+الإيقاف الفوري: أنشئ ملف STOP.txt بجانب الملف (يمنع الدخول الجديد).
+"""
+
+import os
+import sys
+import time
+from typing import List
+
+import live_executor
+import live_feed
+import trading_room as tr
+
+
+def main(argv: List[str]) -> int:
+    if "--i-understand" not in argv:
+        print("مرفوض: أضف --i-understand لتأكيد أنك تتداول بأموال حقيقية.")
+        return 2
+    cfg = tr.TradingConfig()
+    cfg.paper_mode = False
+    try:
+        swapper = live_executor.LiveSwapper(cfg)
+        swapper.assert_allowed(tr.emergency_stop_active())
+    except live_executor.LiveTradingBlocked as exc:
+        print(f"الحي محظور: {exc}")
+        return 2
+
+    # الرصيد الحقيقي من الشبكة بدل القيمة الثابتة في الإعدادات
+    res = live_executor._http(live_executor.SOLANA_RPC_URL, {
+        "jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [swapper.address]})
+    cfg.start_sol = res["result"]["value"] / live_executor.LAMPORTS_PER_SOL
+
+    notifier = tr.Notifier()
+    room = tr.ChiefOrchestrator(cfg, notifier)
+    room.executor.enable_live(swapper)
+    print(f"المحفظة {swapper.address[:4]}...{swapper.address[-4:]} | الرصيد {cfg.start_sol:.5f} SOL | "
+          f"سقف الصفقة {cfg.live_max_trade_sol} SOL | احتياطي الرسوم {cfg.gas_reserve_sol} SOL")
+
+    interval = 300
+    if "--loop" in argv:
+        interval = max(60, int(argv[argv.index("--loop") + 1]))
+    while True:
+        try:
+            live_feed.scan_once(room)
+        except Exception as exc:  # noqa: BLE001 - لا نُسقط الحلقة؛ المراكز المفتوحة تحتاج مراقبة
+            notifier.send(f"[خطأ تنفيذ] {type(exc).__name__}: {exc}")
+        if "--loop" not in argv:
+            return 0
+        if tr.emergency_stop_active() and not room.portfolio.positions:
+            print("إيقاف طارئ ولا مراكز مفتوحة.")
+            return 0
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

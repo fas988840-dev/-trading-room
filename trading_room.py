@@ -51,6 +51,10 @@ class TradingConfig:
     # --- Jito (محاكاة فقط؛ الحد الأدنى للإكرامية 1000 lamports) ---
     jito_tip_lamports: int = 10_000       # إكرامية Jito المفترضة لكل صفقة (0.00001 SOL)
 
+    # --- التنفيذ الحقيقي (مقفل افتراضياً، انظر live_executor.py) ---
+    live_max_trade_sol: float = 0.02      # سقف حجم الصفقة الحية الواحدة
+    live_slippage_bps: int = 300          # أقصى انزلاق مقبول: 3%
+
     # --- الرافعة المالية ---
     max_leverage_meme: float = 1.0        # ممنوعة تماماً على عملات الميم
     max_leverage_main: float = 2.0        # حد أقصى منخفض للأصول الرئيسية
@@ -106,6 +110,7 @@ class Opportunity:
     sell_slippage_pct: Optional[float] = None  # انزلاق بيع 500 دولار (Jupiter)
     risky_extensions: List[str] = field(default_factory=list)  # امتدادات Token-2022 الخطرة
     data_source: str = "demo"                  # "demo" أو "live"
+    mint: str = ""                             # عنوان العملة (مطلوب للتنفيذ الحقيقي)
 
 
 @dataclass
@@ -130,6 +135,9 @@ class Position:
     peak: float                       # أعلى سعر وصلت إليه الصفقة
     last_price: float
     breakeven: bool = False           # هل تم تأمين الصفقة؟
+    mint: str = ""                    # للتنفيذ الحقيقي فقط
+    token_amount: int = 0             # كمية العملة المشتراة (وحدات صغرى) للتنفيذ الحقيقي
+    live: bool = False
 
     def market_value(self) -> float:
         """القيمة الحالية للهامش بعد احتساب الربح أو الخسارة."""
@@ -549,11 +557,12 @@ class ExecutionEngine:
         self.cfg = cfg
         self.portfolio = portfolio
         self.notifier = notifier
+        self.swapper = None   # منفّذ حقيقي اختياري (LiveSwapper)
 
     def open_position(self, opp: Opportunity, size_sol: float, leverage: float) -> Position:
         """يفتح صفقة. في هذا الملف تكون محاكاة فقط."""
         if not self.cfg.paper_mode:
-            raise RuntimeError("التنفيذ الحقيقي غير مفعّل في هذا الملف، ولا يُسمح بالتداول الحي هنا.")
+            return self._open_live(opp, size_sol, leverage)
 
         if emergency_stop_active():
             raise RuntimeError("إيقاف طارئ: وُجد ملف STOP.txt، لا دخول جديد.")
@@ -579,6 +588,35 @@ class ExecutionEngine:
             f"إكرامية Jito {tip_lamports} lamports (محاكاة، لا إرسال)"
         )
         return pos
+
+    def _open_live(self, opp: Opportunity, size_sol: float, leverage: float) -> Position:
+        """شراء حقيقي عبر Jupiter + Jito. يرفض ما لم تتحقق كل بوابات الأمان."""
+        if self.swapper is None:
+            raise RuntimeError("التنفيذ الحقيقي غير مهيّأ (لا swapper). استخدم enable_live().")
+        if leverage > 1.0:
+            raise RuntimeError("الرافعة غير مدعومة في التنفيذ الحقيقي (spot فقط).")
+        if not opp.mint:
+            raise RuntimeError("لا يوجد عنوان mint للعملة.")
+        tip_sol = jito_sender.clamp_tip(self.cfg.jito_tip_lamports) / jito_sender.LAMPORTS_PER_SOL
+        available = self.portfolio.available_sol()
+        if size_sol <= 0 or size_sol + tip_sol > available + 1e-9:
+            raise RuntimeError("الحجم + الإكرامية يتجاوز المتاح (احتياطي الرسوم محمي).")
+        fill = self.swapper.buy(opp.mint, size_sol, emergency_stop_active())
+        stop = opp.price * (1 - self.cfg.initial_stop_pct)
+        pos = Position(symbol=opp.symbol, entry=opp.price, margin_sol=size_sol, leverage=1.0,
+                       stop=stop, peak=opp.price, last_price=opp.price,
+                       mint=opp.mint, token_amount=fill.out_amount, live=True)
+        self.portfolio.cash_sol -= size_sol + tip_sol
+        self.portfolio.positions[opp.symbol] = pos
+        self.portfolio.traded_symbols.add(opp.symbol)
+        self.notifier.send(
+            f"[فتح صفقة - حقيقي] {opp.symbol} | حجم {size_sol:.6f} SOL | "
+            f"وقف أولي {stop:.8f} | tx {fill.signature}")
+        return pos
+
+    def enable_live(self, swapper) -> None:
+        """يربط منفّذ Jupiter/Jito. بدونه يبقى الحي مرفوضاً."""
+        self.swapper = swapper
 
     def on_price(self, symbol: str, price: float) -> Optional[ClosedTrade]:
         """يُستدعى مع كل تحديث للسعر. يُرجع الصفقة المغلقة إن أُغلقت."""
@@ -621,6 +659,10 @@ class ExecutionEngine:
 
     def close_position(self, symbol: str, price: float, reason: str) -> ClosedTrade:
         """يغلق الصفقة ويحسب الربح أو الخسارة."""
+        pos = self.portfolio.positions.get(symbol)
+        if pos is not None and pos.live:
+            # بيع حقيقي أولاً؛ إن فشل تبقى الصفقة مفتوحة ويُرفع الخطأ (لا نفترض الإغلاق)
+            self.swapper.sell(pos.mint, pos.token_amount)
         pos = self.portfolio.positions.pop(symbol)
         price_ret = (price - pos.entry) / pos.entry
         margin_ret = max(-1.0, price_ret * pos.leverage)     # لا تُخسر أكثر من الهامش
@@ -999,6 +1041,7 @@ def fetch_real_opportunity(mint: str, requested_leverage: float = 1.0) -> Option
         sell_slippage_pct=fetch_sell_slippage_pct(mint, price, mi["decimals"]),
         risky_extensions=mi["risky_extensions"],
         data_source="live",
+        mint=mint,
     )
 
 
