@@ -80,7 +80,9 @@ class LiveFeedMonitoringTests(unittest.TestCase):
             evaluate=unittest.mock.Mock(),
         )
 
-        live_feed.scan_once(room)
+        # Isolate this test to one watched asset; the production watchlist has multiple assets.
+        with patch.object(live_feed, "WATCHLIST", [("SOL", "test-mint", "main")]):
+            live_feed.scan_once(room)
 
         log_closed.assert_called_once_with(closed)
         room.evaluate.assert_not_called()
@@ -96,7 +98,9 @@ class LiveFeedMonitoringTests(unittest.TestCase):
             evaluate=unittest.mock.Mock(),
         )
 
-        live_feed.scan_once(room)
+        # Isolate this test to one watched asset; the production watchlist has multiple assets.
+        with patch.object(live_feed, "WATCHLIST", [("SOL", "test-mint", "main")]):
+            live_feed.scan_once(room)
 
         room.evaluate.assert_not_called()
 
