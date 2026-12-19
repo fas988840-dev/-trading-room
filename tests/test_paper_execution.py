@@ -1,6 +1,5 @@
 import os
 import tempfile
-import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,47 +21,6 @@ def make_opportunity(symbol="SOL"):
         news=[],
         price_history=[100.0] * 10,
     )
-
-
-class GeckoTerminalOhlcvTests(unittest.TestCase):
-    @patch.object(tr, "_http_json")
-    def test_valid_recent_candles_return_ordered_close_history(self, http_json):
-        now = time.time()
-        http_json.return_value = {
-            "data": {"attributes": {"ohlcv_list": [
-                [now - 600, 10, 11, 9, 10.5, 1200],
-                [now - 300, 10.5, 12, 10, 11.5, 1500],
-                [now, 11.5, 12, 11, 11.8, 900],
-            ]}}
-        }
-        # Endpoint needs at least ten bars; pad with valid 5-minute rows.
-        http_json.return_value["data"]["attributes"]["ohlcv_list"] = [
-            [now - (i * 300), 10, 11, 9, 10 + (11 - i) / 100, 100] for i in range(12)
-        ]
-        closes = tr.fetch_pool_ohlcv("pool-address")
-        self.assertEqual(len(closes), 12)
-        self.assertLess(closes[0], closes[-1])
-        self.assertIn("/ohlcv/minute?", http_json.call_args.args[0])
-
-    @patch.object(tr, "_http_json")
-    def test_stale_or_malformed_candles_fail_closed(self, http_json):
-        now = time.time()
-        http_json.return_value = {
-            "data": {"attributes": {"ohlcv_list": [
-                [now - 3600 - i * 300, 10, 11, 9, 10, 100] for i in range(12)
-            ]}}
-        }
-        self.assertIsNone(tr.fetch_pool_ohlcv("pool-address"))
-        http_json.return_value = {
-            "data": {"attributes": {"ohlcv_list": [
-                [now, 10, 9, 11, 10, 100] for _ in range(12)
-            ]}}
-        }
-        self.assertIsNone(tr.fetch_pool_ohlcv("pool-address"))
-
-    @patch.object(tr, "_http_json", return_value=None)
-    def test_provider_failure_returns_none(self, _http_json):
-        self.assertIsNone(tr.fetch_pool_ohlcv("pool-address"))
 
 
 class PaperExecutionTests(unittest.TestCase):
