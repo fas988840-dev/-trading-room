@@ -35,3 +35,23 @@ class JitoSenderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodexFindingTests(unittest.TestCase):
+    def test_existing_query_params_preserved(self):
+        req = js.build_request(TX, url=js.JITO_URL + "?uuid=abc")
+        self.assertIn("uuid=abc", req.url)
+        self.assertIn("bundleOnly=true", req.url)
+        self.assertEqual(req.url.count("?"), 1)
+
+    def test_jsonrpc_error_raises(self):
+        import io, json as _json
+        req = js.build_request(TX)
+        class R(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        with patch("urllib.request.urlopen", return_value=R(_json.dumps({"error": {"code": -1}}).encode())):
+            with self.assertRaises(RuntimeError):
+                js.send(req, live=True)
+        with patch("urllib.request.urlopen", return_value=R(_json.dumps({"result": "SIG"}).encode())):
+            self.assertEqual(js.send(req, live=True)["result"], "SIG")

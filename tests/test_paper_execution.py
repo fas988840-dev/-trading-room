@@ -132,3 +132,17 @@ class LiveFeedMonitoringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TipAccountingTests(unittest.TestCase):
+    @patch.object(tr, "emergency_stop_active", return_value=False)
+    def test_closed_pnl_includes_tip(self, _stop):
+        cfg = tr.TradingConfig()
+        portfolio = tr.Portfolio(cfg)
+        engine = tr.ExecutionEngine(cfg, portfolio, tr.Notifier())
+        start_cash = portfolio.cash_sol
+        engine.open_position(make_opportunity(), 0.01, 1.0)
+        trade = engine.close_position("SOL", 100.0, "flat")   # سعر الدخول نفسه
+        tip_sol = cfg.jito_tip_lamports / 1e9
+        self.assertAlmostEqual(trade.pnl_sol, -tip_sol, places=6)
+        self.assertAlmostEqual(portfolio.cash_sol, start_cash - tip_sol, places=9)
