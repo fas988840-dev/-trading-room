@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,7 +37,7 @@ class GeckoTerminalOhlcvTests(unittest.TestCase):
         }
         # Endpoint needs at least ten bars; pad with valid 5-minute rows.
         http_json.return_value["data"]["attributes"]["ohlcv_list"] = [
-            [now - (i * 300), 10, 11, 9, 10 + i / 100, 100] for i in range(12)
+            [now - (i * 300), 10, 11, 9, 10 + (11 - i) / 100, 100] for i in range(12)
         ]
         closes = tr.fetch_pool_ohlcv("pool-address")
         self.assertEqual(len(closes), 12)
