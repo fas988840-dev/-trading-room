@@ -139,6 +139,7 @@ class Position:
     token_amount: int = 0             # كمية العملة المشتراة (وحدات صغرى) للتنفيذ الحقيقي
     live: bool = False
     fee_sol: float = 0.0              # إكرامية Jito المدفوعة (تدخل في الربح/الخسارة المعلنة)
+    cost_sol: float = 0.0             # (حي) SOL المدفوع فعلياً عند الشراء شاملاً الرسوم
 
     def market_value(self) -> float:
         """القيمة الحالية للهامش بعد احتساب الربح أو الخسارة."""
@@ -606,10 +607,12 @@ class ExecutionEngine:
             raise RuntimeError("الحجم + الإكرامية خارج المتاح أو أقل من الحد الأدنى (احتياطي الرسوم محمي).")
         fill = self.swapper.buy(opp.mint, size_sol, emergency_stop_active())
         stop = opp.price * (1 - self.cfg.initial_stop_pct)
+        spent = fill.sol_delta / jito_sender.LAMPORTS_PER_SOL if fill.sol_delta > 0 else size_sol + tip_sol
         pos = Position(symbol=opp.symbol, entry=opp.price, margin_sol=size_sol, leverage=1.0,
                        stop=stop, peak=opp.price, last_price=opp.price,
-                       mint=opp.mint, token_amount=fill.out_amount, live=True, fee_sol=tip_sol)
-        self.portfolio.cash_sol -= size_sol + tip_sol
+                       mint=opp.mint, token_amount=fill.out_amount, live=True,
+                       fee_sol=max(0.0, spent - size_sol), cost_sol=spent)
+        self.portfolio.cash_sol -= spent
         self.portfolio.positions[opp.symbol] = pos
         self.portfolio.traded_symbols.add(opp.symbol)
         self.save_live_state()
@@ -686,19 +689,25 @@ class ExecutionEngine:
     def close_position(self, symbol: str, price: float, reason: str) -> ClosedTrade:
         """يغلق الصفقة ويحسب الربح أو الخسارة."""
         pos = self.portfolio.positions.get(symbol)
+        live_proceeds = None
         if pos is not None and pos.live:
             # بيع حقيقي أولاً؛ إن فشل تبقى الصفقة مفتوحة ويُرفع الخطأ (لا نفترض الإغلاق)
-            self.swapper.sell(pos.mint, pos.token_amount)
-            sell_tip = jito_sender.clamp_tip(self.cfg.jito_tip_lamports) / jito_sender.LAMPORTS_PER_SOL
-            pos.fee_sol += sell_tip
-            self.portfolio.cash_sol -= sell_tip
+            fill = self.swapper.sell(pos.mint, pos.token_amount)
+            if fill.sol_delta > 0:
+                live_proceeds = fill.sol_delta / jito_sender.LAMPORTS_PER_SOL   # الصافي الفعلي من الشبكة
         pos = self.portfolio.positions.pop(symbol)
-        price_ret = (price - pos.entry) / pos.entry
-        margin_ret = max(-1.0, price_ret * pos.leverage)     # لا تُخسر أكثر من الهامش
-        gross_sol = pos.margin_sol * margin_ret
-        self.portfolio.cash_sol += pos.margin_sol + gross_sol  # الإكرامية خُصمت من الرصيد عند الفتح
-        pnl_sol = gross_sol - pos.fee_sol                      # الصافي المعلن بعد الإكرامية
-        net_pct = pnl_sol / pos.margin_sol if pos.margin_sol else 0.0
+        if live_proceeds is not None:
+            # حي: الربح/الخسارة من SOL الفعلي (المستلم - المدفوع) لا من سعر التغذية
+            self.portfolio.cash_sol += live_proceeds
+            pnl_sol = live_proceeds - (pos.cost_sol or pos.margin_sol + pos.fee_sol)
+            net_pct = pnl_sol / pos.cost_sol if pos.cost_sol else 0.0
+        else:
+            price_ret = (price - pos.entry) / pos.entry
+            margin_ret = max(-1.0, price_ret * pos.leverage)     # لا تُخسر أكثر من الهامش
+            gross_sol = pos.margin_sol * margin_ret
+            self.portfolio.cash_sol += pos.margin_sol + gross_sol  # الإكرامية خُصمت من الرصيد عند الفتح
+            pnl_sol = gross_sol - pos.fee_sol                      # الصافي المعلن بعد الإكرامية
+            net_pct = pnl_sol / pos.margin_sol if pos.margin_sol else 0.0
 
         trade = ClosedTrade(
             symbol=symbol, entry=pos.entry, exit_price=price,

@@ -68,7 +68,8 @@ class LiveGateTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):              # بدون swapper
             engine.open_position(make_opportunity(), 0.01, 1.0)
         swapper = MagicMock()
-        swapper.buy.return_value = le.FillResult("SIG", 10_000_000, 555)
+        swapper.buy.return_value = le.FillResult("SIG", 10_000_000, 555, 10_010_000)
+        swapper.sell.return_value = le.FillResult("S2", 555, 0, 9_000_000)
         engine.enable_live(swapper)
         opp = make_opportunity()
         opp.mint = "MINT"
@@ -78,8 +79,10 @@ class LiveGateTests(unittest.TestCase):
             pos = engine.open_position(opp, 0.01, 1.0)
         self.assertTrue(pos.live)
         self.assertEqual(pos.token_amount, 555)
-        engine.close_position("SOL", 90.0, "test")
+        trade = engine.close_position("SOL", 90.0, "test")
         swapper.sell.assert_called_once_with("MINT", 555)
+        # الربح/الخسارة من SOL الفعلي: 0.009 - 0.01001
+        self.assertAlmostEqual(trade.pnl_sol, 0.009 - 0.01001, places=6)
 
     def test_failed_live_sell_keeps_position_open(self):
         self.cfg.paper_mode = False
@@ -110,7 +113,8 @@ class LiveGapTests(unittest.TestCase):
         engine = tr.ExecutionEngine(cfg, portfolio, tr.Notifier())
         engine.LIVE_STATE_FILE = os.path.join(tmp, "live.json")
         swapper = MagicMock()
-        swapper.buy.return_value = le.FillResult("SIG", 1, 77)
+        swapper.buy.return_value = le.FillResult("SIG", 1, 77, 0)
+        swapper.sell.return_value = le.FillResult("S2", 77, 0, 5_000_000)
         engine.enable_live(swapper)
         return cfg, portfolio, engine, swapper
 
@@ -138,3 +142,65 @@ class LiveGapTests(unittest.TestCase):
             self.assertEqual((restored.mint, restored.token_amount), ("M", 77))
             engine2.close_position("SOL", 90.0, "t")
             self.assertEqual(engine2.restore_live_state(), 0)
+
+
+class ExecutorReconcileTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = tr.TradingConfig()
+        self.cfg.paper_mode = False
+        seed = b"\x05" * 32
+        self.sw = le.LiveSwapper(self.cfg, ss.b58encode(seed + ss.public_key(seed)))
+        self.env = patch.dict(os.environ, {"TRADING_ROOM_LIVE": le.LIVE_ENV_VALUE})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_buy_uses_actual_wallet_delta_not_quote(self):
+        self.sw.token_balance = MagicMock(side_effect=[100, 1100])
+        self.sw.sol_balance = MagicMock(side_effect=[5_000_000_000, 4_989_000_000])
+        self.sw._submit = MagicMock(return_value="SIG")
+        self.sw._confirm = MagicMock(return_value=True)
+        fill = self.sw.buy("M", 0.01, False)
+        self.assertEqual(fill.out_amount, 1000)
+        self.assertEqual(fill.sol_delta, 11_000_000)
+
+    def test_unresolved_buy_halts_and_raises(self):
+        self.sw.token_balance = MagicMock(return_value=0)
+        self.sw.sol_balance = MagicMock(return_value=1)
+        self.sw._submit = MagicMock(return_value="SIG")
+        self.sw._confirm = MagicMock(return_value=False)
+        self.sw._wait_balance = MagicMock(return_value=None)
+        self.sw._halt = MagicMock()
+        with self.assertRaises(RuntimeError):
+            self.sw.buy("M", 0.01, False)
+        self.sw._halt.assert_called_once()
+
+    def test_timed_out_buy_that_landed_is_tracked(self):
+        self.sw.token_balance = MagicMock(side_effect=[0, 500])
+        self.sw.sol_balance = MagicMock(side_effect=[2_000_000_000, 1_990_000_000])
+        self.sw._submit = MagicMock(return_value="SIG")
+        self.sw._confirm = MagicMock(return_value=False)
+        self.sw._wait_balance = MagicMock(return_value=500)
+        self.assertEqual(self.sw.buy("M", 0.01, False).out_amount, 500)
+
+    def test_sell_sells_full_actual_balance(self):
+        self.sw.token_balance = MagicMock(return_value=1234)
+        self.sw.sol_balance = MagicMock(side_effect=[1_000_000_000, 1_010_000_000])
+        self.sw._submit = MagicMock(return_value="SIG")
+        self.sw._confirm = MagicMock(return_value=True)
+        fill = self.sw.sell("M", 5)
+        self.sw._submit.assert_called_once_with("M", le.WSOL_MINT, 1234)
+        self.assertEqual(fill.sol_delta, 10_000_000)
+
+    def test_default_jupiter_host_is_not_lite(self):
+        self.assertNotIn("lite-api", le.JUPITER_BASE)
+
+
+class RunLiveTests(unittest.TestCase):
+    def test_hidden_input_fails_closed_without_tty(self):
+        import getpass, run_live
+        def fake(prompt):
+            import warnings
+            warnings.warn("no echo control", getpass.GetPassWarning)
+            return "SECRET"
+        with patch.object(getpass, "getpass", fake):
+            self.assertEqual(run_live._hidden_input("k: "), "")
