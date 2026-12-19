@@ -100,3 +100,41 @@ class LiveGateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveGapTests(unittest.TestCase):
+    def _engine(self, tmp):
+        cfg = tr.TradingConfig()
+        cfg.paper_mode = False
+        portfolio = tr.Portfolio(cfg)
+        engine = tr.ExecutionEngine(cfg, portfolio, tr.Notifier())
+        engine.LIVE_STATE_FILE = os.path.join(tmp, "live.json")
+        swapper = MagicMock()
+        swapper.buy.return_value = le.FillResult("SIG", 1, 77)
+        engine.enable_live(swapper)
+        return cfg, portfolio, engine, swapper
+
+    def test_size_clamped_to_live_cap(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _p, engine, swapper = self._engine(tmp)
+            opp = make_opportunity(); opp.mint = "M"
+            with patch.object(tr, "emergency_stop_active", return_value=False):
+                pos = engine.open_position(opp, 0.15, 1.0)
+            self.assertEqual(pos.margin_sol, cfg.live_max_trade_sol)
+            self.assertEqual(swapper.buy.call_args[0][1], cfg.live_max_trade_sol)
+
+    def test_positions_survive_restart_and_clear_on_close(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            _c, _p, engine, _s = self._engine(tmp)
+            opp = make_opportunity(); opp.mint = "M"
+            with patch.object(tr, "emergency_stop_active", return_value=False):
+                engine.open_position(opp, 0.01, 1.0)
+            _c2, portfolio2, engine2, _s2 = self._engine(tmp)
+            self.assertEqual(engine2.restore_live_state(), 1)
+            restored = portfolio2.positions["SOL"]
+            self.assertTrue(restored.live)
+            self.assertEqual((restored.mint, restored.token_amount), ("M", 77))
+            engine2.close_position("SOL", 90.0, "t")
+            self.assertEqual(engine2.restore_live_state(), 0)
