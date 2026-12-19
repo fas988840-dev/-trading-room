@@ -60,6 +60,9 @@ def main(argv: List[str]) -> int:
     notifier = tr.Notifier()
     room = tr.ChiefOrchestrator(cfg, notifier)
     room.executor.enable_live(swapper)
+    restored = room.executor.restore_live_state()
+    if restored:
+        print(f"استُعيد {restored} مركز حي من live_positions.json (الوقف يعمل عليها).")
     print(f"المحفظة {swapper.address[:4]}...{swapper.address[-4:]} | الرصيد {cfg.start_sol:.5f} SOL | "
           f"سقف الصفقة {cfg.live_max_trade_sol} SOL | احتياطي الرسوم {cfg.gas_reserve_sol} SOL")
 

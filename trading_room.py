@@ -600,9 +600,10 @@ class ExecutionEngine:
         if not opp.mint:
             raise RuntimeError("لا يوجد عنوان mint للعملة.")
         tip_sol = jito_sender.clamp_tip(self.cfg.jito_tip_lamports) / jito_sender.LAMPORTS_PER_SOL
+        size_sol = min(size_sol, self.cfg.live_max_trade_sol)   # السقف الحي: نقلّص ولا نرفض
         available = self.portfolio.available_sol()
-        if size_sol <= 0 or size_sol + tip_sol > available + 1e-9:
-            raise RuntimeError("الحجم + الإكرامية يتجاوز المتاح (احتياطي الرسوم محمي).")
+        if size_sol < self.cfg.min_trade_sol or size_sol + tip_sol > available + 1e-9:
+            raise RuntimeError("الحجم + الإكرامية خارج المتاح أو أقل من الحد الأدنى (احتياطي الرسوم محمي).")
         fill = self.swapper.buy(opp.mint, size_sol, emergency_stop_active())
         stop = opp.price * (1 - self.cfg.initial_stop_pct)
         pos = Position(symbol=opp.symbol, entry=opp.price, margin_sol=size_sol, leverage=1.0,
@@ -611,10 +612,33 @@ class ExecutionEngine:
         self.portfolio.cash_sol -= size_sol + tip_sol
         self.portfolio.positions[opp.symbol] = pos
         self.portfolio.traded_symbols.add(opp.symbol)
+        self.save_live_state()
         self.notifier.send(
             f"[فتح صفقة - حقيقي] {opp.symbol} | حجم {size_sol:.6f} SOL | "
             f"وقف أولي {stop:.8f} | tx {fill.signature}")
         return pos
+
+    LIVE_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_positions.json")
+
+    def save_live_state(self) -> None:
+        """يحفظ المراكز الحية على القرص؛ بدونه يضيع الوقف عند إعادة تشغيل البرنامج."""
+        data = {sym: vars(p) for sym, p in self.portfolio.positions.items() if p.live}
+        tmp = self.LIVE_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, self.LIVE_STATE_FILE)
+
+    def restore_live_state(self) -> int:
+        """يستعيد المراكز الحية المحفوظة. يُرجع عددها."""
+        try:
+            with open(self.LIVE_STATE_FILE, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (FileNotFoundError, ValueError):
+            return 0
+        for sym, raw in data.items():
+            self.portfolio.positions[sym] = Position(**raw)
+            self.portfolio.traded_symbols.add(sym)
+        return len(data)
 
     def enable_live(self, swapper) -> None:
         """يربط منفّذ Jupiter/Jito. بدونه يبقى الحي مرفوضاً."""
@@ -682,6 +706,8 @@ class ExecutionEngine:
             leverage=pos.leverage, reason=reason,
         )
         self.portfolio.closed.append(trade)
+        if self.swapper is not None:
+            self.save_live_state()
         self.notifier.send(
             f"[إغلاق] {symbol} | {trade.pnl_pct:+.2f}% | {trade.pnl_sol:+.6f} SOL | {reason}"
         )
