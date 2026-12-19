@@ -76,6 +76,8 @@ DECISION_LOG = os.path.join(HERE, "decisions_v2.csv")   # ملف جديد حتى
 PRICE_FIELDS = ["time", "symbol", "price"]
 DECISION_FIELDS = ["time", "symbol", "action", "score", "reason", "price",
                    "liquidity_usd", "top10_pct", "sell_slippage_pct", "data_source"]
+CLOSED_LOG = os.path.join(HERE, "closed_trades_paper.csv")
+CLOSED_FIELDS = ["time", "symbol", "entry", "exit_price", "pnl_pct", "pnl_sol", "leverage", "reason"]
 
 
 # ============================================================
@@ -105,6 +107,15 @@ def log_decision(opp: Opportunity, decision) -> None:
         "score": decision.weighted_score, "reason": decision.reason, "price": opp.price,
         "liquidity_usd": round(opp.liquidity_usd), "top10_pct": opp.top10_pct,
         "sell_slippage_pct": opp.sell_slippage_pct, "data_source": opp.data_source,
+    })
+
+
+def log_closed_trade(trade) -> None:
+    """يسجل إغلاق الصفقة الافتراضية الناتج عن تحديث السعر."""
+    append_csv(CLOSED_LOG, CLOSED_FIELDS, {
+        "time": now_iso(), "symbol": trade.symbol, "entry": trade.entry,
+        "exit_price": trade.exit_price, "pnl_pct": trade.pnl_pct,
+        "pnl_sol": trade.pnl_sol, "leverage": trade.leverage, "reason": trade.reason,
     })
 
 
@@ -163,9 +174,24 @@ def scan_once(room: ChiefOrchestrator) -> None:
             print(f"[{symbol}] تعذر جلب البيانات")
             continue
         log_price(symbol, opp.price)
+        # مرّر كل سعر جديد إلى محرك المحاكاة لمراقبة الوقف والتأمين.
+        closed_trade = room.executor.on_price(symbol, opp.price)
+        if closed_trade is not None:
+            log_closed_trade(closed_trade)
         print(f"\n### {symbol} @ {opp.price:.6g} | سيولة ${opp.liquidity_usd:,.0f} | "
               f"انزلاق {round(opp.sell_slippage_pct, 2) if opp.sell_slippage_pct is not None else '؟'}% | "
               f"top10 {opp.top10_pct if opp.top10_pct is not None else '؟'}%")
+
+        # لا تفتح مركزاً ثانياً للرمز نفسه، ولا تعاود الدخول في دورة إغلاق المركز.
+        if closed_trade is not None:
+            print(f"[{symbol}] أُغلق مركز المحاكاة في هذه الدورة؛ تم تخطي إعادة الدخول.")
+            continue
+        if symbol in room.portfolio.positions:
+            pos = room.portfolio.positions[symbol]
+            print(f"[{symbol}] مراقبة مركز المحاكاة القائم | الدخول {pos.entry:.8g} | "
+                  f"آخر سعر {pos.last_price:.8g} | الوقف {pos.stop:.8g}")
+            continue
+
         decision = room.evaluate(opp)
         log_decision(opp, decision)
         print(f"أخبار: {len(opp.news)} | النتيجة: {decision.action} | الدرجة {decision.weighted_score}")
