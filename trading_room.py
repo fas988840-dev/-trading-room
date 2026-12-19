@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -819,16 +820,24 @@ DANGEROUS_EXTENSIONS = {"permanentDelegate", "transferFeeConfig", "transferHook"
 
 def _http_json(url: str, payload: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
     """طلب JSON بسيط. يُرجع None عند أي فشل."""
-    try:
-        data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(
-            url, data=data,
-            headers={"Content-Type": "application/json", "User-Agent": "trading-room/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        print(f"[بيانات] فشل الطلب {url[:60]}: {exc}")
-        return None
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    for attempt in range(4):  # إعادة المحاولة عند 429 بانتظار متزايد: 2، 4، 8 ثوانٍ
+        try:
+            req = urllib.request.Request(
+                url, data=data,
+                headers={"Content-Type": "application/json", "User-Agent": "trading-room/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < 3:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            print(f"[بيانات] فشل الطلب {url[:60]}: {exc}")
+            return None
+        except Exception as exc:  # noqa: BLE001
+            print(f"[بيانات] فشل الطلب {url[:60]}: {exc}")
+            return None
+    return None
 
 
 def _rpc(method: str, params: list) -> Optional[dict]:
