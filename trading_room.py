@@ -4,10 +4,11 @@ trading_room.py
 غرفة تداول متعددة الوكلاء (Multi-Agent Trading Room)
 
 - يعمل بمكتبات بايثون القياسية فقط (بدون تثبيت أي حزمة).
-- الوضع الافتراضي محاكاة (paper_mode = True)، ولا يرسل أي أمر حقيقي لأي منصة.
+- الوضع الافتراضي محاكاة (paper_mode = True): لا يُرسَل أي أمر حقيقي عند تشغيل هذا الملف أو live_feed.py.
+- التداول الحقيقي لا يبدأ إلا من run_live.py وبعد كل بوابات التأكيد فيه.
 - لا يحتوي الملف على أي مفاتيح خاصة أو كلمات سر أو عبارات استرداد للمحفظة.
 - مفتاح إيقاف طارئ: إنشاء ملف STOP.txt بجانب هذا الملف يمنع أي دخول جديد، وحذفه يستأنف العمل.
-- بيانات السوق هنا تجريبية. لربط بيانات حقيقية استبدل build_demo_opportunities().
+- التشغيل بلا معاملات يستخدم بيانات تجريبية؛ أما --live MINT فيقرأ بيانات حقيقية ويبقى محاكاة.
 - هذا الملف تعليمي وتجريبي، وليس نصيحة استثمارية.
 """
 
@@ -16,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -48,8 +50,9 @@ class TradingConfig:
     max_main_alloc: float = 0.20          # 20% من المتاح كحد أقصى للأصول الرئيسية
     min_trade_sol: float = 0.01           # أصغر صفقة مسموحة
 
-    # --- Jito (محاكاة فقط؛ الحد الأدنى للإكرامية 1000 lamports) ---
-    jito_tip_lamports: int = 10_000       # إكرامية Jito المفترضة لكل صفقة (0.00001 SOL)
+    # --- Jito (الحد الأدنى للإكرامية 1000 lamports) ---
+    # في المحاكاة تكلفة محسوبة فقط؛ وفي run_live.py تُدفع فعلياً.
+    jito_tip_lamports: int = 10_000       # إكرامية Jito لكل صفقة (0.00001 SOL)
 
     # --- التنفيذ الحقيقي (مقفل افتراضياً، انظر live_executor.py) ---
     live_max_trade_sol: float = 0.02      # سقف حجم الصفقة الحية الواحدة
@@ -235,6 +238,40 @@ def security_problems(opp: Opportunity, cfg: TradingConfig) -> List[str]:
     return problems
 
 
+SECRET_ENV_NAMES = ("SOLANA_SECRET_KEY", "TELEGRAM_BOT_TOKEN", "JUPITER_API_KEY",
+                    "HELIUS_API_KEY", "CRYPTOPANIC_TOKEN")
+_SECRET_PATTERNS = (
+    re.compile(r"((?:api[-_]?key|auth_token|access_token|token)=)[^&'\"\n]+", re.IGNORECASE),
+    re.compile(r"(/bot)[^/\n]+(?=/)"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """يحجب المفاتيح من أي نص قبل طباعته أو إرساله (رسائل أخطاء urllib قد تحمل الرابط أو الترويسة كاملة)."""
+    text = str(text)
+    values = [os.environ.get(name, "").strip() for name in SECRET_ENV_NAMES]
+    # بعض مزودي RPC يضعون المفتاح داخل مسار الرابط لا في الاستعلام
+    try:
+        values.append(urllib.parse.urlsplit(os.environ.get("SOLANA_RPC_URL", "")).path.strip("/"))
+    except ValueError:
+        pass
+    for value in values:
+        if len(value) >= 6:
+            for form in (value, repr(value)[1:-1]):   # الترويسات تُطبع بصيغة repr
+                text = text.replace(form, "***")
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub(r"\1***", text)
+    return text
+
+
+def _url_host(url: str) -> str:
+    """اسم المضيف فقط: المسار والاستعلام قد يحملان مفتاحاً."""
+    try:
+        return urllib.parse.urlsplit(url).hostname or "؟"
+    except ValueError:
+        return "؟"
+
+
 STOP_FILE_NAME = "STOP.txt"
 
 
@@ -290,7 +327,7 @@ def send_telegram(token: str, chat_id: str, text: str) -> bool:
         with urllib.request.urlopen(url, data=data, timeout=10) as resp:
             return resp.getcode() == 200
     except Exception as exc:
-        print(f"[Telegram] تعذّر الإرسال: {exc}")
+        print(f"[Telegram] تعذّر الإرسال: {redact_secrets(exc)}")
         return False
 
 
@@ -306,6 +343,7 @@ class Notifier:
         return bool(self.token and self.chat_id)
 
     def send(self, text: str) -> bool:
+        text = redact_secrets(text)
         print(text)
         if not self.telegram_enabled:
             return False
@@ -927,12 +965,12 @@ def simulate_price_moves(room: ChiefOrchestrator, opp: Opportunity, returns: Lis
 
 
 # ============================================================
-# 10-ب) بيانات حقيقية (قراءة فقط، بدون أي مفاتيح)
+# 10-ب) بيانات حقيقية (قراءة فقط، لا مفتاح محفظة)
 # ============================================================
 # المصادر (من محادثاتنا السابقة): DexScreener للسعر والسيولة والحجم،
 # Solana RPC لصلاحيات Mint/Freeze وامتدادات Token-2022 وتركّز الحاملين،
 # Jupiter لمحاكاة بيع 500 دولار (الانزلاق الحقيقي).
-# الحيتان والأخبار تحتاج Helius/GMGN ومفتاحاً، فتبقى فارغة هنا.
+# الحيتان غير متصلة بأي مصدر بعد فتبقى فارغة؛ والأخبار يضيفها live_feed.py إن وُجد مفتاح CryptoPanic.
 # هذا القسم لا ينفّذ أي أمر شراء أو بيع. تحقق من توثيق كل منصة لأن الـ endpoints تتغير.
 
 DEXSCREENER_URL = "https://api.dexscreener.com/latest/dex/tokens/"
@@ -958,10 +996,10 @@ def _http_json(url: str, payload: Optional[dict] = None, timeout: int = 10,
             if exc.code == 429 and attempt < 3:
                 time.sleep(2 ** (attempt + 1))
                 continue
-            print(f"[بيانات] فشل الطلب {url.split('?')[0]}: {exc}")
+            print(f"[بيانات] فشل الطلب {_url_host(url)}: {redact_secrets(exc)}")
             return None
         except Exception as exc:  # noqa: BLE001
-            print(f"[بيانات] فشل الطلب {url.split('?')[0]}: {exc}")
+            print(f"[بيانات] فشل الطلب {_url_host(url)}: {redact_secrets(exc)}")
             return None
     return None
 
