@@ -936,20 +936,22 @@ def simulate_price_moves(room: ChiefOrchestrator, opp: Opportunity, returns: Lis
 # هذا القسم لا ينفّذ أي أمر شراء أو بيع. تحقق من توثيق كل منصة لأن الـ endpoints تتغير.
 
 DEXSCREENER_URL = "https://api.dexscreener.com/latest/dex/tokens/"
-JUPITER_QUOTE_URL = "https://lite-api.jup.ag/swap/v1/quote"
+JUPITER_QUOTE_URL = "https://api.jup.ag/swap/v1/quote"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
 DANGEROUS_EXTENSIONS = {"permanentDelegate", "transferFeeConfig", "transferHook"}
 
 
-def _http_json(url: str, payload: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
+def _http_json(url: str, payload: Optional[dict] = None, timeout: int = 10,
+               headers: Optional[dict] = None) -> Optional[dict]:
     """طلب JSON بسيط. يُرجع None عند أي فشل."""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     for attempt in range(4):  # إعادة المحاولة عند 429 بانتظار متزايد: 2، 4، 8 ثوانٍ
         try:
             req = urllib.request.Request(
                 url, data=data,
-                headers={"Content-Type": "application/json", "User-Agent": "trading-room/1.0"})
+                headers={"Content-Type": "application/json", "User-Agent": "trading-room/1.0",
+                         **(headers or {})})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
@@ -1008,7 +1010,8 @@ def fetch_sell_slippage_pct(mint: str, price: float, decimals: int, usd: float =
     amount = int(usd / price * (10 ** decimals))
     q = urllib.parse.urlencode({"inputMint": mint, "outputMint": USDC_MINT,
                                 "amount": amount, "slippageBps": 50})
-    res = _http_json(f"{JUPITER_QUOTE_URL}?{q}")
+    key = os.environ.get("JUPITER_API_KEY")   # اختياري: يرفع حد الطلبات
+    res = _http_json(f"{JUPITER_QUOTE_URL}?{q}", headers={"x-api-key": key} if key else None)
     try:
         out_usd = int(res["outAmount"]) / 1e6
         return max(0.0, (1 - out_usd / usd) * 100.0)

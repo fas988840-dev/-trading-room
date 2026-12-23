@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 live_positions.json
 STOP.txt
+keys.txt

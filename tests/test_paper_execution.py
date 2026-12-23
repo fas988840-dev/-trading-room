@@ -84,7 +84,7 @@ class LiveFeedMonitoringTests(unittest.TestCase):
     def test_close_cycle_does_not_reenter(self, log_closed, _log_price, build):
         build.return_value = make_opportunity()
         closed = tr.ClosedTrade("SOL", 100.0, 90.0, -10.0, -0.001, 1.0, "stop")
-        room = SimpleNamespace(
+        room = SimpleNamespace(cfg=SimpleNamespace(paper_mode=True), 
             executor=SimpleNamespace(on_price=lambda _s, _p: closed),
             portfolio=SimpleNamespace(positions={}),
             evaluate=unittest.mock.Mock(),
@@ -102,7 +102,7 @@ class LiveFeedMonitoringTests(unittest.TestCase):
     def test_existing_position_is_monitored_without_second_evaluation(self, _log_price, build):
         build.return_value = make_opportunity()
         position = SimpleNamespace(entry=100.0, last_price=101.0, stop=92.0)
-        room = SimpleNamespace(
+        room = SimpleNamespace(cfg=SimpleNamespace(paper_mode=True), 
             executor=SimpleNamespace(on_price=lambda _s, _p: None),
             portfolio=SimpleNamespace(positions={"SOL": position}),
             evaluate=unittest.mock.Mock(),

@@ -16,8 +16,8 @@ import sys
 import time
 from typing import List
 
+import live_feed  # أولاً: يقرأ keys.txt ويضبط SOLANA_RPC_URL قبل أن يقرأه live_executor عند الاستيراد
 import live_executor
-import live_feed
 import trading_room as tr
 
 

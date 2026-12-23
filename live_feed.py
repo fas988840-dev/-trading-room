@@ -164,7 +164,10 @@ def build_opportunity(symbol: str, mint: str, category: str) -> Optional[Opportu
 
 def scan_once(room: ChiefOrchestrator) -> None:
     print("=" * 56)
-    print("وضع المحاكاة فقط: أسعار حقيقية للقراءة، بدون أي أمر تنفيذ")
+    if room.cfg.paper_mode:
+        print("وضع المحاكاة فقط: أسعار حقيقية للقراءة، بدون أي أمر تنفيذ")
+    else:
+        print("⚠️ تداول حقيقي: قد تُنفَّذ أوامر شراء وبيع بأموال حقيقية")
     print("وقت التشغيل (UTC):", now_iso())
     print("Helius:", "مفعّل" if KEYS.get("HELIUS_API_KEY") else "غير مضبوط",
           "| CryptoPanic:", "مفعّل" if KEYS.get("CRYPTOPANIC_TOKEN") else "غير مضبوط")
