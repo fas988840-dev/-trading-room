@@ -47,6 +47,7 @@ HOLDER_CHANGE_PCT = 0.1      # أصغر تغيّر لحامل واحد يُعر�
 SOL_NOISE = 0.01             # رسوم وإيجار حسابات، لا تُعد مقابل صفقة
 USD_NOISE = 0.01
 MAX_TX_VERSION = 1           # الشبكة تستخدم الإصدار 1؛ القيمة 0 تجعل RPC يرفض تلك المعاملات
+MAX_FOLLOWED = 20            # أقصى عدد محافظ مكتشفة تُتابَع لاحقاً (كل محفظة طلبات RPC في كل فحص)
 
 WHALES_FILE = os.path.join(live_feed.HERE, "whales.txt")
 STATE_FILE = os.path.join(live_feed.HERE, "whale_state.json")
@@ -100,7 +101,7 @@ def load_state() -> dict:
         state = {}
     if not isinstance(state, dict):
         state = {}
-    for key in ("wallets", "holders", "failed", "tokens"):
+    for key in ("wallets", "holders", "failed", "tokens", "followed", "unfollowed"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
     return state
@@ -219,7 +220,7 @@ def check_wallet(wallet: str, label: str, state: dict, watched: Dict[str, str], 
             if event and is_notable(event, set(watched)):
                 shown += 1
                 report_event(event, wallet, label, signature, item.get("blockTime"), watched,
-                             notifier.send if last else print)   # أول فحص: معاملات قديمة، بلا Telegram
+                             notifier.send if last else print, state)   # أول فحص: معاملات قديمة، بلا Telegram
         state["wallets"][wallet] = signature
     if not shown:
         print(f"[{label}] لا صفقات كبيرة جديدة ({len(signatures)} معاملة)")
@@ -257,11 +258,13 @@ def check_token(symbol: str, mint: str, state: dict, known: Dict[str, str], noti
             failed += 1
             continue
         # محافظ whales.txt تُعرض في قسمها، فلا نكررها هنا
-        if trade and trade[0] not in known and is_notable(trade[1], set()):
+        # المحافظ المتابَعة تُفحص في قسم المتابعة، فلا يُسجَّل حدثها مرتين
+        if trade and trade[0] not in known and trade[0] not in state.get("followed", {}) \
+                and is_notable(trade[1], set()):
             shown += 1
             wallet, event = trade
             report_event(event, wallet, wallet, item["signature"], item.get("blockTime"), {mint: symbol},
-                         notifier.send if last else print)
+                         notifier.send if last else print, state)
     if signatures:
         state["tokens"][mint] = signatures[0]["signature"]
     print(f"[{symbol}] صفقات كبيرة: {shown} | قُرئت {len(batch) - failed} معاملة من {len(good)}")
@@ -269,8 +272,76 @@ def check_token(symbol: str, mint: str, state: dict, known: Dict[str, str], noti
         print("   لم تُقرأ كل المعاملات؛ قلّل مدة --loop أو ارفع MAX_TX_PER_TOKEN")
 
 
+# ============================================================
+# 4) متابعة المحافظ المكتشفة (عرض فقط)
+# ============================================================
+
+def logged_signatures() -> set:
+    """توقيعات الأحداث المسجلة، حتى لا يُسجَّل الحدث نفسه مرتين (اكتشاف العملة ثم متابعة المحفظة)."""
+    import csv
+    try:
+        with open(EVENT_LOG, newline="", encoding="utf-8") as fh:
+            return {row.get("signature") for row in csv.DictReader(fh) if row.get("signature")}
+    except OSError:
+        return set()
+
+
+def read_events() -> List[dict]:
+    import csv
+    try:
+        with open(EVENT_LOG, newline="", encoding="utf-8") as fh:
+            return list(csv.DictReader(fh))
+    except OSError:
+        return []
+
+
+def follow_wallet(state: dict, wallet: str, signature: str, when: str) -> None:
+    """يحفظ عنواناً عاماً لمحفظة ظهرت في صفقة شراء/بيع كبيرة، ويبدأ متابعتها من تلك المعاملة."""
+    if not ADDRESS_RE.fullmatch(wallet or ""):
+        return
+    for key in ("followed", "unfollowed", "wallets"):   # حالة اختبار قديمة قد لا تحوي هذه المفاتيح
+        if not isinstance(state.get(key), dict):
+            state[key] = {}
+    followed = state["followed"]
+    if wallet in followed or wallet in state["unfollowed"]:
+        return
+    followed[wallet] = {"since": when, "signature": signature}
+    # المتابعة تبدأ بعد معاملة الاكتشاف، فلا تُعاد قراءة صفقات قديمة ولا تُسجَّل مرة أخرى
+    if signature and wallet not in state["wallets"]:
+        state["wallets"][wallet] = signature
+    while len(followed) > MAX_FOLLOWED:
+        oldest = min(followed, key=lambda w: followed[w].get("since") or "")
+        del followed[oldest]
+        state["unfollowed"][oldest] = True      # حتى لا يعيدها seed_followed من السجل في الفحص التالي
+
+
+def seed_followed(state: dict) -> None:
+    """يضيف للقائمة المحافظ التي سُجّلت صفقاتها الكبيرة في whale_events.csv (شراء/بيع فقط)."""
+    first: Dict[str, dict] = {}
+    latest: Dict[str, dict] = {}
+    for row in read_events():
+        wallet = row.get("wallet") or ""
+        if row.get("action") in ("buy", "sell") and ADDRESS_RE.fullmatch(wallet):
+            first.setdefault(wallet, row)        # صفقة الاكتشاف: منها تُحسب الصفقات اللاحقة في اللوحة
+            latest[wallet] = row                 # آخر صفقة مسجلة: منها تبدأ قراءة المعاملات الجديدة
+    for key in ("followed", "unfollowed", "wallets"):
+        if not isinstance(state.get(key), dict):
+            state[key] = {}
+    for wallet, row in first.items():
+        if wallet in state["followed"] or wallet in state["unfollowed"]:
+            continue
+        follow_wallet(state, wallet, row.get("signature") or "", row.get("time") or "")
+        if wallet in state["followed"]:
+            state["followed"][wallet]["cursor"] = latest[wallet].get("signature") or ""
+            if latest[wallet].get("signature") and wallet not in state["wallets"]:
+                state["wallets"][wallet] = latest[wallet]["signature"]
+
+
 def report_event(event: dict, wallet: str, label: str, signature: str,
-                 block_time: Optional[int], watched: Dict[str, str], output) -> None:
+                 block_time: Optional[int], watched: Dict[str, str], output,
+                 state: Optional[dict] = None) -> None:
+    if signature and signature in logged_signatures():
+        return                          # مسجّل من قبل عبر المسار الآخر
     when = (datetime.fromtimestamp(block_time, timezone.utc).isoformat(timespec="seconds")
             if block_time else "")
     value = f" مقابل {event['value']:,.2f} {event['currency']}" if event["value"] is not None else ""
@@ -279,6 +350,8 @@ def report_event(event: dict, wallet: str, label: str, signature: str,
            f"{when} | {signature}")
     live_feed.append_csv(EVENT_LOG, EVENT_FIELDS, {
         **event, "time": when, "wallet": wallet, "label": label, "signature": signature})
+    if state is not None and event["action"] in ("buy", "sell"):
+        follow_wallet(state, wallet, signature, when)
 
 
 # ============================================================
@@ -328,12 +401,19 @@ def scan_once(notifier) -> None:
     whales = load_whales()
     watched = {mint: symbol for symbol, mint, _ in live_feed.WATCHLIST}
     state = load_state()
+    seed_followed(state)
     for mint, symbol in watched.items():
         if mint != WSOL:
             check_token(symbol, mint, state, whales, notifier)
             save_state(state)
     for wallet, label in whales.items():
         check_wallet(wallet, label, state, watched, notifier)
+        save_state(state)
+    tracked = [(w, i) for w, i in state["followed"].items() if w not in whales]
+    if tracked:
+        print(f"متابعة {len(tracked)} محفظة اكتُشفت من صفقات كبيرة (عرض فقط)")
+    for wallet, info in tracked:
+        check_wallet(wallet, short(wallet), state, watched, notifier)
         save_state(state)
     for mint, symbol in watched.items():
         if mint != WSOL:                # SOL عملة الشبكة، ولا قائمة حاملين لها بهذه الطريقة

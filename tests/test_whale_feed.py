@@ -175,7 +175,8 @@ class MonitorTests(unittest.TestCase):
     def test_corrupt_state_starts_fresh(self):
         for text in ("{bad", "[]", '{"wallets": 3}'):
             self.write(wf.STATE_FILE, text)
-            self.assertEqual(wf.load_state(), {"wallets": {}, "holders": {}, "failed": {}, "tokens": {}})
+            self.assertEqual(wf.load_state(), {"wallets": {}, "holders": {}, "failed": {}, "tokens": {},
+                                              "followed": {}, "unfollowed": {}})
 
 
 class DiscoveryTests(unittest.TestCase):
