@@ -589,6 +589,10 @@ class RiskGuardian(Agent):
 # 7) وكيل التنفيذ (الوكيل 8)
 # ============================================================
 
+class LiveStateCorrupt(RuntimeError):
+    """ملف المراكز الحية موجود لكن لا يمكن قراءته؛ لا يجوز افتراض عدم وجود مراكز."""
+
+
 class ExecutionEngine:
     """الوكيل 8: فتح الصفقات، الوقف الأولي، التأمين (Breakeven)، والوقف المتحرك."""
 
@@ -675,12 +679,25 @@ class ExecutionEngine:
         try:
             with open(self.LIVE_STATE_FILE, encoding="utf-8") as fh:
                 data = json.load(fh)
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
             return 0
-        for sym, raw in data.items():
-            self.portfolio.positions[sym] = Position(**raw)
+        except ValueError as exc:       # يشمل JSONDecodeError
+            raise LiveStateCorrupt(
+                f"{os.path.basename(self.LIVE_STATE_FILE)} تالف ولا يمكن قراءته.") from exc
+        # ملف موجود لكنه تالف: لا نفترض أنه لا مراكز، فقد يكون هناك مركز حي بلا مراقبة.
+        if not isinstance(data, dict):
+            raise LiveStateCorrupt(f"{os.path.basename(self.LIVE_STATE_FILE)} ليس بالصيغة المتوقعة.")
+        restored = {}
+        try:
+            for sym, raw in data.items():
+                restored[sym] = Position(**raw)
+        except TypeError as exc:
+            raise LiveStateCorrupt(
+                f"{os.path.basename(self.LIVE_STATE_FILE)} يحوي مركزاً بصيغة غير متوقعة.") from exc
+        for sym, pos in restored.items():
+            self.portfolio.positions[sym] = pos
             self.portfolio.traded_symbols.add(sym)
-        return len(data)
+        return len(restored)
 
     def enable_live(self, swapper) -> None:
         """يربط منفّذ Jupiter/Jito. بدونه يبقى الحي مرفوضاً."""
@@ -723,6 +740,12 @@ class ExecutionEngine:
         if price <= pos.stop:
             reason = "وقف متحرك" if pos.breakeven else "وقف خسارة أولي"
             return self.close_position(symbol, price, reason)
+        if pos.live:
+            # احفظ القمة والوقف المتحرك والتأمين، وإلا عادت بعد إعادة التشغيل إلى الوقف الأولي.
+            try:
+                self.save_live_state()
+            except OSError as exc:
+                self.notifier.send(f"[تحذير] تعذر حفظ حالة المركز الحي {symbol}: {type(exc).__name__}")
         return None
 
     def close_position(self, symbol: str, price: float, reason: str) -> ClosedTrade:

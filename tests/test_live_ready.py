@@ -17,6 +17,9 @@ def setUpModule():
     p = patch.object(tr.ExecutionEngine, "LIVE_STATE_FILE", os.path.join(tmp.name, "live.json"))
     p.start()
     unittest.addModuleCleanup(p.stop)
+    q = patch.object(le, "PENDING_SELLS_FILE", os.path.join(tmp.name, "pending.json"))
+    q.start()
+    unittest.addModuleCleanup(q.stop)
 
 
 class SignerTests(unittest.TestCase):
@@ -158,6 +161,10 @@ class ExecutorReconcileTests(unittest.TestCase):
     def setUp(self):
         self.cfg = tr.TradingConfig()
         self.cfg.paper_mode = False
+        try:
+            os.remove(le.PENDING_SELLS_FILE)      # كل اختبار يبدأ بلا بيع معلّق محفوظ
+        except FileNotFoundError:
+            pass
         seed = b"\x05" * 32
         self.sw = le.LiveSwapper(self.cfg, ss.b58encode(seed + ss.public_key(seed)))
         self.env = patch.dict(os.environ, {"TRADING_ROOM_LIVE": le.LIVE_ENV_VALUE})

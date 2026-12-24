@@ -40,9 +40,12 @@ def _balance_sol(swapper) -> float:
 
 
 def _sync_cash(room, swapper) -> None:
-    """يصحّح الرصيد النقدي من الشبكة (الانزلاق والرسوم الفعلية) قبل كل دورة."""
-    invested = sum(p.margin_sol for p in room.portfolio.positions.values() if p.live)
-    room.portfolio.cash_sol = max(0.0, _balance_sol(swapper) - invested)
+    """يصحّح الرصيد النقدي من الشبكة (الانزلاق والرسوم الفعلية) قبل كل دورة.
+
+    رصيد SOL على الشبكة هو النقد غير المستثمر فقط (قيمة المراكز صارت عملات)، كما في المحاكاة بعد الشراء.
+    خصم قيمة المراكز منه مرة أخرى كان يقلّل المتاح ويُظهر خسارة يومية غير حقيقية.
+    """
+    room.portfolio.cash_sol = max(0.0, _balance_sol(swapper))
 
 
 def main(argv: List[str]) -> int:
@@ -64,23 +67,43 @@ def main(argv: List[str]) -> int:
         return 2
     try:
         swapper = live_executor.LiveSwapper(cfg, secret)
-        swapper.assert_allowed(tr.emergency_stop_active())
-    except live_executor.LiveTradingBlocked as exc:
+        # STOP.txt لا يمنع التشغيل: يمنع الشراء فقط (evaluate وbuy يفحصانه)، وتبقى مراقبة وقف المراكز المفتوحة.
+        swapper.assert_allowed(False)
+    except (live_executor.LiveTradingBlocked, live_executor.PendingSellsCorrupt) as exc:
         print(f"الحي محظور: {exc}")
         return 2
+    if tr.emergency_stop_active():
+        print("STOP.txt موجود: لن يُفتح أي دخول جديد، وتستمر مراقبة وقف المراكز المفتوحة إن وُجدت.")
 
     # الرصيد الحقيقي من الشبكة بدل القيمة الثابتة في الإعدادات
-    cfg.start_sol = _balance_sol(swapper)
+    try:
+        cfg.start_sol = _balance_sol(swapper)
+    except Exception as exc:  # noqa: BLE001 - لا traceback قد يكشف رابط RPC
+        print(f"تعذرت قراءة رصيد المحفظة: {type(exc).__name__}: {tr.redact_secrets(str(exc))}")
+        return 2
     live_feed.CLOSED_LOG = os.path.join(live_feed.HERE, "closed_trades_live.csv")  # سجل حي منفصل عن المحاكاة
 
     notifier = tr.Notifier()
     room = tr.ChiefOrchestrator(cfg, notifier)
     room.executor.enable_live(swapper)
-    restored = room.executor.restore_live_state()
+    try:
+        restored = room.executor.restore_live_state()
+    except tr.LiveStateCorrupt as exc:
+        try:
+            with open(live_executor.STOP_FILE, "a", encoding="utf-8"):
+                pass
+        except OSError:
+            pass
+        print(f"تعذرت استعادة المراكز الحية: {exc} أُنشئ STOP.txt لمنع الدخول الجديد. "
+              "راجع المحفظة وlive_positions.json يدوياً قبل أي تشغيل.")
+        return 2
     if restored:
         print(f"استُعيد {restored} مركز حي من live_positions.json (الوقف يعمل عليها).")
     print(f"المحفظة {swapper.address[:4]}...{swapper.address[-4:]} | الرصيد {cfg.start_sol:.5f} SOL | "
           f"سقف الصفقة {cfg.live_max_trade_sol} SOL | احتياطي الرسوم {cfg.gas_reserve_sol} SOL")
+    if cfg.start_sol < cfg.gas_reserve_sol + cfg.min_trade_sol:
+        print(f"الرصيد {cfg.start_sol:.5f} SOL أقل من احتياطي الرسوم {cfg.gas_reserve_sol} SOL "
+              f"+ الحد الأدنى للصفقة {cfg.min_trade_sol} SOL: لن يُفتح دخول جديد حتى يزيد الرصيد.")
 
     interval = 300
     if "--loop" in argv:
