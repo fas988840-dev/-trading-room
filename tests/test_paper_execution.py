@@ -130,6 +130,42 @@ class LiveFeedMonitoringTests(unittest.TestCase):
         self.assertIn("95.0", contents)
 
 
+class EmergencyStopRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = tr.TradingConfig()
+        self.cfg.paper_mode = True
+        self.portfolio = tr.Portfolio(self.cfg)
+        self.notifier = tr.Notifier()
+        self.engine = tr.ExecutionEngine(self.cfg, self.portfolio, self.notifier)
+
+    @patch.object(tr, "emergency_stop_active", return_value=True)
+    def test_emergency_stop_rejects_new_paper_position(self, _stop):
+        with self.assertRaisesRegex(RuntimeError, "إيقاف طارئ"):
+            self.engine.open_position(make_opportunity(), 0.01, 1.0)
+        self.assertEqual(self.portfolio.positions, {})
+        self.assertEqual(self.portfolio.closed, [])
+
+    @patch.object(tr, "emergency_stop_active", return_value=True)
+    def test_orchestrator_ignores_new_opportunity_during_emergency_stop(self, _stop):
+        self.cfg.entry_threshold = 0.0   # لولا الإيقاف لكان القرار دخولاً
+        room = tr.ChiefOrchestrator(self.cfg, self.notifier)
+        decision = room.evaluate(make_opportunity())
+        self.assertEqual(decision.action, "IGNORE")
+        self.assertIn("إيقاف طارئ", decision.reason)
+        self.assertEqual(decision.size_sol, 0.0)
+        self.assertEqual(room.portfolio.positions, {})
+
+    def test_existing_paper_position_remains_monitorable_during_stop(self):
+        with patch.object(tr, "emergency_stop_active", return_value=False):   # لا يتأثر بوجود STOP.txt على الجهاز
+            pos = self.engine.open_position(make_opportunity(), 0.01, 1.0)
+        with patch.object(tr, "emergency_stop_active", return_value=True):
+            closed = self.engine.on_price("SOL", pos.stop - 0.01)
+        self.assertIsNotNone(closed)
+        self.assertEqual(closed.symbol, "SOL")
+        self.assertNotIn("SOL", self.portfolio.positions)
+        self.assertEqual(len(self.portfolio.closed), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 
