@@ -273,6 +273,7 @@ def _url_host(url: str) -> str:
 
 
 STOP_FILE_NAME = "STOP.txt"
+WSOL_MINT = "So11111111111111111111111111111111111111112"
 
 
 def emergency_stop_active() -> bool:
@@ -792,6 +793,13 @@ class ChiefOrchestrator:
         if emergency_stop_active():
             reason = "إيقاف طارئ: ملف STOP.txt موجود"
             self.notifier.send(f"[إيقاف طارئ] {opp.symbol}: تجاهل - {reason}")
+            return Decision(symbol=opp.symbol, action="IGNORE", weighted_score=0.0,
+                            reason=reason, size_sol=0.0, leverage=1.0)
+
+        if not self.cfg.paper_mode and opp.mint == WSOL_MINT:
+            # الشراء الحقيقي يُدفع بـ SOL. نتجاهل بهدوء: رفع خطأ هنا يقطع الدورة فلا يُفحص وقف بقية المراكز.
+            reason = "لا يمكن شراء SOL بـ SOL في التداول الحقيقي"
+            self.notifier.send(f"[قرار الغرفة] {opp.symbol}: تجاهل - {reason}")
             return Decision(symbol=opp.symbol, action="IGNORE", weighted_score=0.0,
                             reason=reason, size_sol=0.0, leverage=1.0)
 

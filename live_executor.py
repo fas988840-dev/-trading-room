@@ -27,6 +27,8 @@ WSOL_MINT = "So11111111111111111111111111111111111111112"
 # api.jup.ag يعمل بدون مفتاح (حد منخفض)، ومع JUPITER_API_KEY (مجاني من portal.jup.ag) حد أعلى.
 JUPITER_BASE = os.environ.get("JUPITER_BASE_URL", "https://api.jup.ag/swap/v1")
 SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
+# معاملة Solana تنتهي صلاحيتها بعد 150 كتلة (60-90 ثانية تقريباً)؛ بعد هذه المدة لا يمكن أن تُنفَّذ متأخرة.
+TX_EXPIRY_S = 180
 LIVE_ENV_VALUE = "I_ACCEPT_REAL_LOSSES"
 LAMPORTS_PER_SOL = jito_sender.LAMPORTS_PER_SOL
 STOP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "STOP.txt")
@@ -72,6 +74,8 @@ class LiveSwapper:
         if not secret:
             raise LiveTradingBlocked("SOLANA_SECRET_KEY غير مضبوط.")
         self._seed, self.address = solana_signer.load_keypair(secret)
+        self._pending_sells = {}        # {mint: بيانات بيع أُرسل ولم يُعرف مصيره بعد}
+        self._sent_at = None            # وقت آخر محاولة إرسال؛ None = لم نصل إلى الإرسال
 
     # ---------- بوابات الأمان ----------
     def assert_allowed(self, stop_active: bool, size_sol: float = 0.0) -> None:
@@ -129,6 +133,7 @@ class LiveSwapper:
         quote = self._quote(in_mint, out_mint, amount)
         signed = solana_signer.sign_transaction_b64(self._swap_tx(quote), self._seed, self.address)
         req = jito_sender.build_request(signed, self.cfg.jito_tip_lamports)
+        self._sent_at = time.time()
         res = jito_sender.send(req, live=True)
         return res["result"]
 
@@ -164,9 +169,32 @@ class LiveSwapper:
         except OSError:
             pass
 
+    def _resolve_pending_sell(self, mint: str, balance: int) -> Optional[FillResult]:
+        """يحسم بيعاً سابقاً: FillResult إن نُفّذ، None إن جاز البيع من جديد، وخطأ إن بقي معلّقاً."""
+        pending = self._pending_sells.get(mint)
+        if pending is None:
+            return None
+        if balance < pending["balance"]:
+            fill = FillResult(pending["signature"] or "", pending["amount"], 0,
+                              self.sol_balance() - pending["sol_before"])
+            del self._pending_sells[mint]
+            return fill
+        status = None
+        if pending["signature"]:
+            res = _rpc("getSignatureStatuses", [[pending["signature"]], {"searchTransactionHistory": True}])
+            status = ((res or {}).get("value") or [None])[0]
+        failed = bool(status and status.get("err"))
+        expired = status is None and time.time() - pending["sent_at"] >= TX_EXPIRY_S
+        if not (failed or expired):
+            raise RuntimeError("بيع سابق ما زال معلّقاً؛ لن يُرسل بيع ثانٍ حتى يُعرف مصيره.")
+        del self._pending_sells[mint]
+        return None
+
     # ---------- التنفيذ ----------
     def buy(self, mint: str, size_sol: float, stop_active: bool) -> FillResult:
         self.assert_allowed(stop_active, size_sol)
+        if mint == WSOL_MINT:
+            raise LiveTradingBlocked("لا يمكن شراء SOL بـ SOL.")
         tok_before, sol_before = self.token_balance(mint), self.sol_balance()
         sig = self._submit(WSOL_MINT, mint, int(size_sol * LAMPORTS_PER_SOL))
         if not self._confirm(sig):
@@ -187,15 +215,30 @@ class LiveSwapper:
     def sell(self, mint: str, token_amount: int = 0, stop_active: bool = False) -> FillResult:
         # البيع مسموح مع STOP.txt (الخروج لا يزيد المخاطرة)، لكن تبقى بوابات paper/env.
         self.assert_allowed(False, 0.0)
-        amount = self.token_balance(mint)          # نبيع الرصيد الفعلي كاملاً لا الرقم المخزَّن
+        if token_amount <= 0:
+            raise RuntimeError("كمية المركز غير معروفة؛ لن يُباع رصيد المحفظة كاملاً. راجع المركز يدوياً.")
+        balance = self.token_balance(mint)
+        earlier = self._resolve_pending_sell(mint, balance)
+        if earlier is not None:
+            return earlier
+        amount = min(token_amount, balance)        # كمية المركز فقط؛ ما كان في المحفظة قبله لا يُباع
         if amount <= 0:
             raise RuntimeError("لا يوجد رصيد من العملة في المحفظة للبيع.")
         sol_before = self.sol_balance()
-        sig = self._submit(mint, WSOL_MINT, amount)
+        pending = {"balance": balance, "sol_before": sol_before, "amount": amount, "signature": None}
+        self._sent_at = None
+        try:
+            sig = pending["signature"] = self._submit(mint, WSOL_MINT, amount)
+        finally:
+            # إن فشل عرض السعر أو البناء قبل الإرسال فلا شيء معلّق، وتجوز الإعادة فوراً
+            if pending["signature"] or self._sent_at is not None:
+                pending["sent_at"] = self._sent_at or time.time()
+                self._pending_sells[mint] = pending
         if not self._confirm(sig):
-            left = self._wait_balance(mint, lambda b: b < amount)
+            left = self._wait_balance(mint, lambda b: b < balance)
             if left is None:
                 raise RuntimeError(
                     f"انتهت مهلة تأكيد البيع {sig} ولم يتغير الرصيد؛ المركز يبقى مفتوحاً. تحقق يدوياً.")
         proceeds = self.sol_balance() - sol_before
+        del self._pending_sells[mint]     # بعد قراءة الرصيد: إن فشلت القراءة تحسمه المحاولة القادمة بلا بيع ثانٍ
         return FillResult(sig, amount, 0, proceeds)
