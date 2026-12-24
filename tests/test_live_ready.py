@@ -224,21 +224,77 @@ class ExecutorReconcileTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self._timed_out_sell(1234)
 
-    def _sell_after_lost_confirmation(self, balance_on_retry):
-        self.sw.token_balance = MagicMock(side_effect=[1234, balance_on_retry])
-        self.sw.sol_balance = MagicMock(return_value=0)
+    def _lost_confirmation(self):
+        """بيع أُرسل (الرصيد 1234، الكمية 5) ثم انقطع الاتصال أثناء انتظار تأكيده."""
+        self.sw.token_balance = MagicMock(return_value=1234)
+        self.sw.sol_balance = MagicMock(return_value=100)
         self.sw._submit = MagicMock(return_value="SIG")
-        self.sw._confirm = MagicMock(side_effect=[OSError("network"), True])
+        self.sw._confirm = MagicMock(side_effect=OSError("network"))
         with self.assertRaises(OSError):
             self.sw.sell("M", 5)
-        self.sw.sell("M", 5)
-        return self.sw._submit.call_count
+        self.sw._confirm = MagicMock(return_value=True)
 
-    def test_retry_does_not_sell_twice_if_first_sale_landed(self):
-        self.assertEqual(self._sell_after_lost_confirmation(1229), 1)
+    def _retry(self, status=None, later=0):
+        now = le.time.time() + later
+        with patch.object(le, "_rpc", return_value={"value": [status]}), \
+             patch.object(le.time, "time", return_value=now):
+            return self.sw.sell("M", 5)
 
-    def test_retry_sells_again_if_first_sale_did_not_land(self):
-        self.assertEqual(self._sell_after_lost_confirmation(1234), 2)
+    def test_retry_reports_real_proceeds_if_first_sale_landed(self):
+        self._lost_confirmation()
+        self.sw.token_balance.return_value = 1229
+        self.sw.sol_balance.return_value = 900
+        fill = self._retry()
+        self.assertEqual((fill.signature, fill.in_amount, fill.sol_delta), ("SIG", 5, 800))
+        self.sw._submit.assert_called_once()
+        self.assertEqual(self.sw._pending_sells, {})
+
+    def test_balance_error_after_confirmed_sale_does_not_resell(self):
+        self.sw.token_balance = MagicMock(side_effect=[1234, 1229])
+        self.sw.sol_balance = MagicMock(side_effect=[100, OSError("rpc"), 900])
+        self.sw._submit = MagicMock(return_value="SIG")
+        self.sw._confirm = MagicMock(return_value=True)
+        with self.assertRaises(OSError):
+            self.sw.sell("M", 5)
+        self.assertEqual(self.sw.sell("M", 5).sol_delta, 800)
+        self.sw._submit.assert_called_once()
+
+    def test_no_second_sale_while_first_is_in_flight(self):
+        self._lost_confirmation()
+        for status, later in ((None, 0), (None, le.TX_EXPIRY_S - 5),
+                              ({"err": None, "confirmationStatus": "processed"}, 9999),
+                              ({"err": None, "confirmationStatus": "finalized"}, 9999)):
+            with self.subTest(status=status, later=later), self.assertRaises(RuntimeError):
+                self._retry(status, later)
+        self.sw._submit.assert_called_once()
+
+    def test_sells_again_after_failure_or_expiry(self):
+        for status, later in (({"err": {"x": 1}}, 0), (None, le.TX_EXPIRY_S + 5)):
+            with self.subTest(status=status):
+                self._lost_confirmation()
+                self._retry(status, later)
+                self.assertEqual(self.sw._submit.call_count, 2)
+
+    def test_failure_before_sending_does_not_delay_retry(self):
+        self.sw.token_balance = MagicMock(return_value=1234)
+        self.sw.sol_balance = MagicMock(return_value=100)
+        self.sw._quote = MagicMock(side_effect=OSError("quote"))
+        with self.assertRaises(OSError):
+            self.sw.sell("M", 5)
+        self.assertEqual(self.sw._pending_sells, {})
+
+    def test_failure_while_sending_is_treated_as_pending(self):
+        self.sw.token_balance = MagicMock(return_value=1234)
+        self.sw.sol_balance = MagicMock(return_value=100)
+        self.sw._quote = MagicMock(return_value={})
+        self.sw._swap_tx = MagicMock(return_value="tx")
+        with patch.object(ss, "sign_transaction_b64", return_value="AAAA"), \
+             patch.object(le.jito_sender, "send", side_effect=OSError("timeout")) as send:
+            with self.assertRaises(OSError):
+                self.sw.sell("M", 5)
+            with self.assertRaises(RuntimeError):
+                self.sw.sell("M", 5)
+            send.assert_called_once()
 
     def test_buying_sol_with_sol_is_blocked(self):
         self.sw._submit = MagicMock()
