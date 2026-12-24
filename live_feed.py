@@ -202,6 +202,26 @@ def pick_monitor_price(pairs: List[dict], mint: str) -> Optional[float]:
     return best[1] if best else None
 
 
+def deepest_pool_idle(mint: str) -> Optional[bool]:
+    """هل أعمق مجمّع Solana (الذي يختار سعره fetch_real_opportunity) بلا أي صفقة خلال الساعة الأخيرة؟
+
+    يقرأ الأزواج المحفوظة من نفس الطلب، فلا طلب إضافي. None إن لم تتوفر الأزواج: لا نعرف.
+    وجود volume.m5 لا يعني أن المجمّع نشط؛ قد يبقى الحقل موجوداً بقيمة قديمة أو صفر.
+    """
+    pairs = getattr(tr, "LAST_DEX_PAIRS", {}).get(mint)
+    if not pairs:
+        return None
+    try:
+        pair = max(pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0))
+    except (TypeError, ValueError):
+        return None
+    hour = (pair.get("txns") or {}).get("h1")
+    if not isinstance(hour, dict):
+        return None                      # لا بيانات تداول للساعة: لا نحكم بأنه خامل
+    trades = (_num(hour.get("buys")) or 0) + (_num(hour.get("sells")) or 0)
+    return trades <= 0
+
+
 def monitor_open_position(room: ChiefOrchestrator, symbol: str, mint: str):
     """يمرر سعراً حديثاً من مجمّع نشط إلى فحص الوقف. لا يفتح أي مركز ولا يقيّم دخولاً."""
     data = tr._http_json(tr.DEXSCREENER_URL + mint) or {}
@@ -244,6 +264,15 @@ def scan_once(room: ChiefOrchestrator) -> None:
             continue
         log_price(symbol, opp.price)
         # مرّر كل سعر جديد إلى محرك المحاكاة لمراقبة الوقف والتأمين.
+        if symbol in room.portfolio.positions and deepest_pool_idle(mint):
+            # أعمق مجمّع بلا تداول خلال الساعة وإن بلّغ عن m5: سعره قديم. افحص الوقف بسعر مجمّع نشط فقط.
+            print(f"[{symbol}] أعمق مجمّع خامل (لا صفقات خلال الساعة)؛ فحص وقف المركز بسعر مجمّع نشط.")
+            closed_trade = monitor_open_position(room, symbol, mint)
+            if symbol in room.portfolio.positions:
+                pos = room.portfolio.positions[symbol]
+                print(f"[{symbol}] مراقبة {kind} القائم | الدخول {pos.entry:.8g} | "
+                      f"آخر سعر {pos.last_price:.8g} | الوقف {pos.stop:.8g}")
+            continue
         closed_trade = room.executor.on_price(symbol, opp.price)
         if closed_trade is not None:
             log_closed_trade(closed_trade)

@@ -32,3 +32,6 @@ dashboard.html.tmp
 
 # بيانات الاختبار التاريخي المحمّلة
 backtest_data/
+
+# نية تجهيز التداول من اللوحة (تسجيل فقط)
+live_start_intent.txt
