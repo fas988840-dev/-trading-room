@@ -1,0 +1,371 @@
+# -*- coding: utf-8 -*-
+"""
+dashboard.py
+لوحة متابعة محلية: أسعار، قرارات المحاكاة وأسبابها، صفقات الحيتان.
+
+- عرض ومحاكاة فقط: لا مفتاح محفظة، لا إيداع، لا أوامر حقيقية (paper_mode مفروض).
+- صفحة واحدة محلية بلا موارد خارجية. لا تُرفع بياناتك إلى أي مكان.
+
+التشغيل:
+    python dashboard.py              يبني dashboard.html من السجلات الموجودة ثم يخرج
+    python dashboard.py --loop 300   يفحص الأسعار والحيتان كل 300 ثانية (الحد الأدنى 60) ويحدّث اللوحة
+                                     على http://127.0.0.1:8765 (من هذا الجهاز فقط). الإيقاف Ctrl+C
+"""
+
+from __future__ import annotations
+
+import csv
+import http.server
+import os
+import re
+import statistics
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from html import escape
+from typing import Dict, List, Optional
+
+import live_feed          # أولاً: يقرأ keys.txt ويضبط SOLANA_RPC_URL
+import trading_room as tr
+import whale_feed
+
+OUT_FILE = os.path.join(live_feed.HERE, "dashboard.html")
+PORT = 8765
+CHART_DAYS = 7
+MAX_POINTS = 600
+AGENT_NAMES = {"whale": "الحيتان", "meme": "الحجم والزخم", "news": "الأخبار", "technical": "التحليل الفني",
+               "leverage": "الرافعة", "portfolio": "حجم الصفقة", "risk": "المخاطر"}
+SIGNATURE_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{64,90}")
+
+
+# ============================================================
+# قراءة السجلات
+# ============================================================
+
+def read_csv(path: str) -> List[dict]:
+    """صفوف السجل من الأقدم إلى الأحدث؛ الصفوف التالفة تُتخطى."""
+    if not os.path.exists(path):
+        return []
+    rows = []
+    with open(path, newline="", encoding="utf-8", errors="replace") as fh:
+        for row in csv.DictReader(fh):
+            row["when"] = parse_time(row.get("time"))
+            if row["when"]:
+                rows.append(row)
+    return rows
+
+
+def parse_time(text: Optional[str]) -> Optional[datetime]:
+    try:
+        when = datetime.fromisoformat(text or "")
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def number(text) -> Optional[float]:
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    return value if tr.math.isfinite(value) else None
+
+
+# ============================================================
+# أجزاء الصفحة (كل نص من السجلات يمر عبر escape)
+# ============================================================
+
+def ltr(text) -> str:
+    return f'<bdi dir="ltr">{escape(str(text))}</bdi>'
+
+
+def clock(when: datetime) -> str:
+    return ltr(when.astimezone().strftime("%m-%d %H:%M"))
+
+
+def price_text(value: Optional[float]) -> str:
+    return "—" if value is None else f"${value:,.2f}" if value >= 1 else f"${value:.4g}"
+
+
+def table(headers: List[str], rows: List[List[str]], empty: str) -> str:
+    if not rows:
+        return f'<p class="empty">{escape(empty)}</p>'
+    head = "".join(f"<th scope=\"col\">{escape(h)}</th>" for h in headers)
+    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
+    return f'<div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def tile(label: str, value: str, note: str = "") -> str:
+    return (f'<div class="tile"><div class="label">{escape(label)}</div><div class="value">{value}</div>'
+            f'<div class="note">{note}</div></div>')
+
+
+def price_chart(symbol: str, rows: List[dict]) -> str:
+    """خط سعر واحد لكل عملة (لا محوران في رسم واحد)."""
+    points = [(r["when"].timestamp(), number(r.get("price"))) for r in rows if r.get("symbol") == symbol]
+    points = [p for p in points if p[1] is not None and p[1] > 0]
+    title = f'<h2>{escape(symbol)}</h2>'
+    if len(points) < 2:
+        return f'<section class="card">{title}<p class="empty">يظهر الرسم بعد فحصين ناجحين.</p></section>'
+    if len(points) > MAX_POINTS:
+        step = -(-len(points) // MAX_POINTS)
+        points = points[::-1][::step][::-1]          # نحافظ على أحدث نقطة
+    width, height, top, bottom = 600, 190, 12, 168
+    t0, t1 = points[0][0], points[-1][0]
+    low, high = min(p for _, p in points), max(p for _, p in points)
+    pad = (high - low) * 0.08 or high * 0.01
+    low, high = low - pad, high + pad
+    xy = [(6 + (t - t0) / ((t1 - t0) or 1) * 520, bottom - (p - low) / (high - low) * (bottom - top))
+          for t, p in points]
+    gap = max(900.0, 3 * statistics.median(b[0] - a[0] for a, b in zip(points, points[1:])))
+    path = " ".join(f"{'M' if i == 0 or points[i][0] - points[i - 1][0] > gap else 'L'}{x:.1f} {y:.1f}"
+                    for i, (x, y) in enumerate(xy))          # الانقطاع يظهر فراغاً لا خطاً وهمياً
+    grid = ""
+    for k in range(3):
+        value = low + (high - low) * (0.1 + 0.4 * k)
+        y = bottom - (value - low) / (high - low) * (bottom - top)
+        grid += (f'<line class="grid" x1="6" x2="526" y1="{y:.1f}" y2="{y:.1f}"/>'
+                 f'<text class="tick" x="534" y="{y + 4:.1f}">{escape(price_text(value))}</text>')
+    data = ";".join(f"{x:.1f},{y:.1f},{datetime.fromtimestamp(t).strftime('%m-%d %H:%M')},{price_text(p).replace(',', '')}"
+                    for (x, y), (t, p) in zip(xy, points))
+    change = (points[-1][1] / points[0][1] - 1) * 100
+    start, end = (ltr(datetime.fromtimestamp(t).strftime("%m-%d %H:%M")) for t in (t0, t1))
+    return (f'<section class="card">{title}<p class="sub">{ltr(price_text(points[-1][1]))} · '
+            f'{ltr(f"{change:+.2f}%")} منذ بداية الرسم</p>'
+            f'<div class="plot" dir="ltr"><svg viewBox="0 0 {width} {height}" role="img" tabindex="0" '
+            f'data-points="{escape(data)}" aria-label="سعر {escape(symbol)}: {escape(price_text(points[-1][1]))}">'
+            f'{grid}<path class="line" d="{path}"/><line class="cross" y1="{top}" y2="{bottom}" x1="0" x2="0"/>'
+            f'<circle class="dot" cx="{xy[-1][0]:.1f}" cy="{xy[-1][1]:.1f}" r="4.5"/></svg><div class="tip"></div></div>'
+            f'<div class="range"><span>{start}</span><span>{end}</span></div></section>')
+
+
+def score_card(symbol: str, decision: dict, agents: Optional[dict], cfg: tr.TradingConfig) -> str:
+    score = number(decision.get("score")) or 0.0
+    bars = ""
+    if agents:
+        for key, name in AGENT_NAMES.items():
+            value = number(agents.get(key))
+            if value is None:
+                continue
+            bars += (f'<div class="bar" title="{escape(name)}: {value:.0f} من 100"><span>{escape(name)} '
+                     f'<small>{ltr(f"{cfg.weights[key] * 100:.0f}%")}</small></span><div class="track">'
+                     f'<i style="width:{max(0.0, min(100.0, value)):.0f}%"></i></div><b>{value:.0f}</b></div>')
+        bars = f'<p class="sub">درجة كل وكيل من 100، وبجانبه وزنه:</p>{bars}'
+    return (f'<section class="card"><h2>آخر قرار: {escape(symbol)}</h2>'
+            f'<p class="sub">{action_text(decision.get("action", ""))} · {clock(decision["when"])}</p>'
+            f'<div class="score"><b>{score:.1f}</b> من 100 · المطلوب {cfg.entry_threshold:.0f}</div>'
+            f'<div class="track big"><i style="width:{max(0.0, min(100.0, score)):.1f}%"></i>'
+            f'<em style="right:{cfg.entry_threshold:.0f}%"></em></div>'
+            f'<p>{escape(decision.get("reason", ""))}</p>{bars}</section>')
+
+
+def action_text(action: str) -> str:
+    return "✓ دخول (محاكاة)" if action == "ENTER" else "✕ تجاهل" if action == "IGNORE" else escape(action)
+
+
+def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] = None, refresh: bool = False) -> str:
+    cfg = room.cfg if room else tr.TradingConfig()
+    now = now or datetime.now(timezone.utc)
+    prices = [r for r in read_csv(live_feed.PRICE_LOG) if r["when"] >= now - timedelta(days=CHART_DAYS)]
+    decisions, closed = read_csv(live_feed.DECISION_LOG), read_csv(live_feed.CLOSED_LOG)
+    agents = {(r.get("symbol"), r["when"]): r for r in read_csv(live_feed.AGENT_LOG)}
+    whales = sorted(read_csv(whale_feed.EVENT_LOG), key=lambda r: r["when"])
+    symbols = [s for s, _, _ in live_feed.WATCHLIST]
+
+    day = [r for r in decisions if r["when"] >= now - timedelta(days=1)]
+    entered = sum(r.get("action") == "ENTER" for r in day)
+    whales_day = [r for r in whales if r["when"] >= now - timedelta(days=1)]
+    pnl = [number(r.get("pnl_sol")) or 0.0 for r in closed]
+    stop = tr.emergency_stop_active()
+    last = max([r["when"] for r in prices + decisions], default=None)
+    stale = last is None or now - last > timedelta(minutes=20)
+
+    tiles = tile("فرص فُحصت خلال 24 ساعة", str(len(day)), f"دخول {entered} · تجاهل {len(day) - entered}")
+    tiles += tile("صفقات حيتان خلال 24 ساعة", str(len(whales_day)),
+                  f'شراء {sum(r.get("action") == "buy" for r in whales_day)} · '
+                  f'بيع {sum(r.get("action") == "sell" for r in whales_day)}')
+    tiles += tile("صفقات محاكاة مغلقة", str(len(closed)),
+                  f"رابحة {sum(p > 0 for p in pnl)} · خاسرة {sum(p < 0 for p in pnl)}" if closed else "لا صفقات بعد")
+    tiles += tile("نتيجة المحاكاة", ltr(f"{sum(pnl):+.5f} SOL") if closed else "—", "بأموال وهمية")
+
+    latest: Dict[str, dict] = {r.get("symbol", ""): r for r in decisions}
+    charts = "".join(price_chart(s, prices) for s in symbols)
+    scores = ""
+    for s in symbols:
+        if s in latest:
+            row = latest[s]
+            match = next((agents[(s, row["when"] + timedelta(seconds=d))] for d in (0, 1)
+                          if (s, row["when"] + timedelta(seconds=d)) in agents), None)
+            scores += score_card(s, row, match, cfg)
+        else:
+            scores += (f'<section class="card"><h2>آخر قرار: {escape(s)}</h2><p class="empty">لا قرارات بعد. '
+                       'إن تكرر ذلك فبيانات العملة ناقصة وتُرفض قبل التقييم.</p></section>')
+
+    names = {mint: s for s, mint, _ in live_feed.WATCHLIST}
+    whale_rows = []
+    for r in reversed(whales[-20:]):
+        value, signature, wallet = number(r.get("value")), r.get("signature") or "", r.get("wallet") or ""
+        label = r.get("label") or wallet
+        mint = r.get("mint") or ""
+        link = (f'<a href="https://solscan.io/tx/{signature}" target="_blank" rel="noopener noreferrer">عرض</a>'
+                if SIGNATURE_RE.fullmatch(signature) else "—")
+        whale_rows.append([
+            clock(r["when"]), escape(whale_feed.ACTIONS.get(r.get("action", ""), r.get("action") or "")),
+            ltr(names.get(mint) or whale_feed.short(mint)), ltr(f'{number(r.get("amount")) or 0:,.2f}'),
+            ltr(f'{value:,.2f} {r.get("currency") or ""}') if value is not None else "—",
+            ltr(whale_feed.short(label)) if label == wallet else escape(label), link])
+
+    open_rows = [[escape(p.symbol), ltr(price_text(p.entry)), ltr(price_text(p.last_price)),
+                  ltr(f"{(p.last_price / p.entry - 1) * 100:+.2f}%"), ltr(price_text(p.stop))]
+                 for p in (room.portfolio.positions.values() if room else [])]
+    closed_rows = [[clock(r["when"]), escape(r.get("symbol") or ""), ltr(f'{number(r.get("pnl_pct")) or 0:+.2f}%'),
+                    ltr(f'{number(r.get("pnl_sol")) or 0:+.5f}'), escape(r.get("reason") or "")]
+                   for r in reversed(closed[-10:])]
+    decision_rows = [[clock(r["when"]), escape(r.get("symbol") or ""), action_text(r.get("action") or ""),
+                      ltr(r.get("score") or ""), ltr(price_text(number(r.get("price")))), escape(r.get("reason") or "")]
+                     for r in reversed(decisions[-15:])]
+
+    status = ("⚠ البيانات قديمة: لا فحص منذ أكثر من 20 دقيقة" if stale else "● البيانات حديثة")
+    return PAGE.format(
+        refresh='<meta http-equiv="refresh" content="60">' if refresh else "",
+        status=status + (" · ⛔ STOP.txt مفعّل" if stop else ""),
+        updated=clock(now), last=clock(last) if last else "—", tiles=tiles, charts=charts, scores=scores,
+        whales=table(["الوقت", "النوع", "العملة", "الكمية", "القيمة", "المحفظة", "المعاملة"], whale_rows,
+                     "لا صفقات كبيرة مسجلة بعد. تظهر هنا من 10 SOL أو 1000 دولار فأعلى."),
+        open=table(["العملة", "الدخول", "الآن", "التغير", "الوقف"], open_rows,
+                   "لا مراكز محاكاة مفتوحة." if room else "تظهر المراكز المفتوحة أثناء التشغيل المستمر فقط."),
+        closed=table(["الوقت", "العملة", "النسبة", "SOL", "السبب"], closed_rows, "لا صفقات محاكاة مغلقة بعد."),
+        decisions=table(["الوقت", "العملة", "القرار", "الدرجة", "السعر", "السبب"], decision_rows,
+                        "لا قرارات بعد. تظهر هنا بعد أول فحص."))
+
+
+PAGE = """<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+{refresh}<title>لوحة المتابعة</title><style>
+:root{{--page:#f9f9f9;--card:#fff;--ink:#191919;--ink2:#666;--line:#e7e7e7;--axis:#c2c2c2;--series:#257de0;color-scheme:light}}
+@media(prefers-color-scheme:dark){{:root{{--page:#0b0b0b;--card:#191919;--ink:#efefef;--ink2:#9c9c9c;--line:#303030;--axis:#474747;--series:#338ced;color-scheme:dark}}}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--page);color:var(--ink);font:15px/1.6 system-ui,-apple-system,sans-serif}}
+main{{max-width:1160px;margin:auto;padding:20px 16px 40px;display:grid;gap:14px}}
+header{{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline}}h1{{font-size:22px;margin:0}}h2{{font-size:16px;margin:0 0 4px}}
+.badge{{border:1px solid var(--axis);border-radius:99px;padding:1px 12px;font-size:13px}}.meta,.sub,.note,.label,.empty,.range{{color:var(--ink2);font-size:13px}}
+.meta{{flex-basis:100%}}.sub{{margin:0 0 8px}}.empty{{margin:4px 0}}
+.card,.tile{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-width:0}}
+.warn{{border-inline-start:4px solid #fbb315}}.tiles{{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}}
+.two{{display:grid;gap:14px;align-items:start;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}}.value{{font-size:26px;font-weight:650}}
+.plot{{position:relative}}svg{{display:block;width:100%;height:auto;overflow:visible;touch-action:pan-y;outline-offset:4px}}
+.grid{{stroke:var(--line)}}.tick{{fill:var(--ink2);font-size:12px}}.line{{fill:none;stroke:var(--series);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}}
+.dot{{fill:var(--series);stroke:var(--card);stroke-width:2}}.cross{{stroke:var(--axis);visibility:hidden}}
+.tip{{position:absolute;top:0;visibility:hidden;background:var(--card);border:1px solid var(--axis);border-radius:8px;padding:4px 10px;font-size:13px;pointer-events:none;white-space:nowrap;transform:translateX(-50%)}}
+.tip b{{display:block}}.range{{display:flex;justify-content:space-between;direction:ltr;padding-inline-end:12%}}
+.score b{{font-size:24px}}.track{{position:relative;height:8px;border-radius:4px;background:var(--line);flex:1}}.track i{{display:block;height:100%;border-radius:4px;background:var(--series)}}
+.big{{height:12px;margin:8px 0 10px}}.track em{{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--ink)}}
+.bar{{display:flex;align-items:center;gap:10px;margin:5px 0;font-size:13px}}.bar span{{width:130px}}.bar small{{color:var(--ink2)}}.bar b{{width:28px;text-align:end;font-variant-numeric:tabular-nums}}
+.scroll{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}}
+th,td{{text-align:start;padding:7px 10px;border-bottom:1px solid var(--line);white-space:nowrap}}th{{color:var(--ink2);font-weight:500;font-size:13px}}td:last-child{{white-space:normal;min-width:90px}}.wide td:last-child{{min-width:210px}}tr:last-child td{{border:0}}a{{color:var(--series)}}bdi{{white-space:nowrap}}
+@media(max-width:560px){{.tick{{font-size:19px}}.value{{font-size:21px}}}}
+</style></head><body><main>
+<header><h1>لوحة المتابعة</h1><span class="badge">محاكاة ومراقبة فقط · لا أوامر حقيقية</span>
+<div class="meta">{status} · آخر فحص {last} · بُنيت الصفحة {updated}</div></header>
+<div class="card warn">القواعد الحالية خسرت في الاختبار التاريخي على سنتين (SOL وJUP) وكانت أسوأ من الاحتفاظ بالعملة. قرارات هذه اللوحة للتعلّم، وليست توصية شراء.</div>
+<div class="tiles">{tiles}</div><div class="two">{charts}</div><div class="two">{scores}</div>
+<section class="card"><h2>صفقات الحيتان</h2><p class="sub">للعرض فقط ولا تدخل في القرار. قد تكون المحفظة بوتاً أو منصة.</p>{whales}</section>
+<div class="two"><section class="card"><h2>مراكز المحاكاة المفتوحة</h2>{open}</section><section class="card"><h2>صفقات المحاكاة المغلقة</h2>{closed}</section></div>
+<section class="card wide"><h2>آخر القرارات</h2>{decisions}</section>
+</main><script>
+document.querySelectorAll('svg[data-points]').forEach(function(svg){{
+  var pts=svg.dataset.points.split(';').map(function(p){{return p.split(',')}}),tip=svg.parentNode.querySelector('.tip'),
+      cross=svg.querySelector('.cross'),dot=svg.querySelector('.dot'),at=pts.length-1;
+  function show(i){{at=Math.max(0,Math.min(pts.length-1,i));var p=pts[at];
+    cross.setAttribute('x1',p[0]);cross.setAttribute('x2',p[0]);cross.style.visibility=tip.style.visibility='visible';
+    dot.setAttribute('cx',p[0]);dot.setAttribute('cy',p[1]);
+    var b=document.createElement('b');b.textContent=p[3];tip.replaceChildren(b,p[2]);
+    tip.style.left=Math.max(12,Math.min(80,p[0]/6))+'%';}}
+  function hide(){{show(pts.length-1);cross.style.visibility=tip.style.visibility='hidden';}}
+  function move(e){{var r=svg.getBoundingClientRect(),x=(e.clientX-r.left)/r.width*600,best=0;
+    pts.forEach(function(p,i){{if(Math.abs(p[0]-x)<Math.abs(pts[best][0]-x))best=i}});show(best);}}
+  svg.addEventListener('pointermove',move);svg.addEventListener('pointerdown',move);svg.addEventListener('pointerleave',hide);
+  svg.addEventListener('focus',function(){{show(at)}});svg.addEventListener('blur',hide);
+  svg.addEventListener('keydown',function(e){{if(e.key==='ArrowLeft')show(at-1);else if(e.key==='ArrowRight')show(at+1);else return;e.preventDefault();}});
+}});
+</script></body></html>
+"""
+
+
+# ============================================================
+# التشغيل
+# ============================================================
+
+def write_page(page: str) -> None:
+    with open(OUT_FILE + ".tmp", "w", encoding="utf-8") as fh:
+        fh.write(page)
+    os.replace(OUT_FILE + ".tmp", OUT_FILE)
+
+
+def start_server(state: dict, port: int = PORT) -> Optional[http.server.ThreadingHTTPServer]:
+    """يقدّم الصفحة من الذاكرة فقط، لهذا الجهاز فقط. لا يقدّم أي ملف (keys.txt في المجلد نفسه)."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/":
+                self.send_error(404)
+                return
+            body = state["page"].encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as exc:
+        print(f"تعذر فتح الصفحة على المنفذ {port} ({exc})؛ افتح dashboard.html مباشرة")
+        return None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def main(argv: List[str]) -> int:
+    if not argv:
+        write_page(build())
+        print(f"بُنيت اللوحة: {OUT_FILE}")
+        return 0
+    if len(argv) != 2 or argv[0] != "--loop" or not argv[1].isdigit():
+        print("الاستخدام: python dashboard.py [--loop ثوانٍ]")
+        return 2
+    interval = max(60, int(argv[1]))
+    cfg = tr.TradingConfig()
+    cfg.paper_mode = True          # مفروض دائماً
+    notifier = tr.Notifier()
+    room = tr.ChiefOrchestrator(cfg, notifier)
+    state = {"page": build(room, refresh=True)}
+    server = start_server(state)
+    if server:
+        print(f"اللوحة: http://127.0.0.1:{PORT}")
+    try:
+        while True:
+            for name, scan in (("الأسعار", lambda: live_feed.scan_once(room)),
+                               ("الحيتان", lambda: whale_feed.scan_once(notifier))):
+                try:
+                    scan()
+                except Exception as exc:  # noqa: BLE001 - فشل فحص لا يوقف اللوحة
+                    print(f"[لوحة] فشل فحص {name}: {type(exc).__name__}: {tr.redact_secrets(exc)}")
+                state["page"] = build(room, refresh=True)
+                write_page(state["page"])
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nأُوقفت اللوحة")
+        return 0
+    finally:
+        if server:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

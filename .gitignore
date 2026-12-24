@@ -25,6 +25,9 @@ whales.txt
 whale_state.json
 whale_state.json.tmp
 whale_events.csv
+agent_scores.csv
+dashboard.html
+dashboard.html.tmp
 
 # بيانات الاختبار التاريخي المحمّلة
 backtest_data/

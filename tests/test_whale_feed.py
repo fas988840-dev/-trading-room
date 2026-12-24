@@ -251,9 +251,9 @@ class IsolationTests(unittest.TestCase):
 
     def test_no_trading_module_uses_whale_feed(self):
         for name in os.listdir(ROOT):
-            if name.endswith(".py") and name != "whale_feed.py":
+            if name.endswith(".py") and name not in ("whale_feed.py", "dashboard.py"):   # أدوات عرض فقط
                 with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
-                    self.assertIsNone(re.search(r"^\s*(import|from)\s+whale_feed", fh.read(), re.M), name)
+                    self.assertIsNone(re.search(r"^\s*(import|from)\s+(whale_feed|dashboard)", fh.read(), re.M), name)
 
     def test_does_not_load_signing_modules(self):
         code = ("import sys, whale_feed; "
