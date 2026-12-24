@@ -970,7 +970,7 @@ def simulate_price_moves(room: ChiefOrchestrator, opp: Opportunity, returns: Lis
 # المصادر (من محادثاتنا السابقة): DexScreener للسعر والسيولة والحجم،
 # Solana RPC لصلاحيات Mint/Freeze وامتدادات Token-2022 وتركّز الحاملين،
 # Jupiter لمحاكاة بيع 500 دولار (الانزلاق الحقيقي).
-# الحيتان غير متصلة بأي مصدر بعد فتبقى فارغة؛ والأخبار يضيفها live_feed.py إن وُجد مفتاح CryptoPanic.
+# الحيتان تبقى فارغة هنا (whale_feed.py للعرض فقط وغير موصول بالقرار)؛ والأخبار يضيفها live_feed.py إن وُجد مفتاح CryptoPanic.
 # هذا القسم لا ينفّذ أي أمر شراء أو بيع. تحقق من توثيق كل منصة لأن الـ endpoints تتغير.
 
 DEXSCREENER_URL = "https://api.dexscreener.com/latest/dex/tokens/"
