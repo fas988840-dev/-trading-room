@@ -1,5 +1,23 @@
 __pycache__/
 *.pyc
-live_positions.json
-STOP.txt
+
+# أسرار: لا تُرفع أبداً
 keys.txt
+keys*.txt
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id.json
+*keypair*.json
+*wallet*.json
+secrets/
+
+# حالة التشغيل وسجلات التداول الشخصية
+STOP.txt
+live_positions.json
+live_positions.json.tmp
+price_history.csv
+decisions*.csv
+closed_trades*.csv
