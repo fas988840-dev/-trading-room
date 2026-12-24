@@ -27,7 +27,7 @@ class DashboardTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
         for module, name in ((live_feed, "PRICE_LOG"), (live_feed, "DECISION_LOG"), (live_feed, "CLOSED_LOG"),
-                             (live_feed, "AGENT_LOG"), (whale_feed, "EVENT_LOG"), (db, "OUT_FILE")):
+                             (live_feed, "AGENT_LOG"), (whale_feed, "EVENT_LOG"), (db, "OUT_FILE"), (db, "DISPLAY_LOG")):
             p = patch.object(module, name, os.path.join(tmp.name, name))
             p.start()
             self.addCleanup(p.stop)
@@ -99,6 +99,35 @@ class DashboardTests(unittest.TestCase):
         self.assertLessEqual(chart.count(";") , db.MAX_POINTS + 1)
         self.assertIn("$100.00", chart)
 
+    @staticmethod
+    def pool(price, liquidity, volume, trades, mint=JUP, chain="solana"):
+        return {"chainId": chain, "baseToken": {"address": mint}, "priceUsd": price,
+                "liquidity": {"usd": liquidity}, "volume": {"h24": volume},
+                "txns": {"h1": {"buys": trades, "sells": 0}}}
+
+    def test_display_price_skips_idle_thin_and_foreign_pools(self):
+        good = self.pool("0.1943", 404_000, 434_000, 256)
+        pools = [self.pool("0.1917", 1_365_000, 900_000, 0),            # الأعمق لكنه خامل
+                 self.pool("0.5", 100, 999_000_000, 50),                 # سيولة ضئيلة بحجم وهمي
+                 self.pool("9", 1e6, 1e9, 50, mint="OTHER"), self.pool("8", 1e6, 1e9, 50, chain="base"),
+                 self.pool("nan", 1e6, 1e9, 50), {"chainId": "solana"},
+                 self.pool("0.1931", 152_000, 18_000, 9), good]
+        self.assertEqual(db.pick_display_price(pools, JUP), 0.1943)
+        self.assertIsNone(db.pick_display_price(pools[:1], JUP))
+
+    def test_display_price_shows_without_touching_decision_data(self):
+        self.prices([(10, 1.0), (5, 2.0)])
+        for minutes, price in ((10, "0.1900"), (5, "0.1943")):
+            with patch.object(tr, "_http_json", return_value={"pairs": [self.pool(price, 1e6, 1e6, 5)]}), \
+                 patch.object(live_feed, "now_iso", return_value=self.stamp(minutes)), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                db.record_display_prices()
+        page = db.build(now=NOW)
+        self.assertIn("$0.1943", page)
+        self.assertIn("$2.00", page)                                      # SOL بلا سعر عرض: يبقى سجله القديم
+        self.assertEqual({r["symbol"] for r in db.read_csv(live_feed.PRICE_LOG)}, {"SOL"})
+        self.assertFalse(os.path.exists(live_feed.DECISION_LOG))
+
     def test_server_exposes_only_the_page(self):
         server = db.start_server({"page": "مرحبا"}, port=0)
         self.addCleanup(server.server_close)
@@ -122,6 +151,7 @@ class DashboardTests(unittest.TestCase):
             raise RuntimeError("down")
         out = io.StringIO()
         with patch.object(live_feed, "scan_once", side_effect=scan), \
+             patch.object(db, "record_display_prices") as display, \
              patch.object(whale_feed, "scan_once") as whales, patch.object(db, "start_server", return_value=None), \
              patch.object(db.time, "sleep", side_effect=KeyboardInterrupt) as sleep, contextlib.redirect_stdout(out):
             self.assertEqual(db.main(["--loop", "5"]), 0)
@@ -129,6 +159,7 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(rooms[0].cfg.paper_mode)
         self.assertIsNone(rooms[0].executor.swapper)
         whales.assert_called_once()
+        display.assert_called_once()
         sleep.assert_called_once_with(60)
         self.assertTrue(os.path.exists(db.OUT_FILE))
 
