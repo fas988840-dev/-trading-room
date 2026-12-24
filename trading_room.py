@@ -982,6 +982,7 @@ def simulate_price_moves(room: ChiefOrchestrator, opp: Opportunity, returns: Lis
 # هذا القسم لا ينفّذ أي أمر شراء أو بيع. تحقق من توثيق كل منصة لأن الـ endpoints تتغير.
 
 DEXSCREENER_URL = "https://api.dexscreener.com/latest/dex/tokens/"
+LAST_DEX_PAIRS: dict = {}     # آخر أزواج Solana قرأها fetch_real_opportunity لكل mint (بلا طلب إضافي)
 JUPITER_QUOTE_URL = "https://api.jup.ag/swap/v1/quote"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
@@ -1093,6 +1094,7 @@ def fetch_real_opportunity(mint: str, requested_leverage: float = 1.0) -> Option
     """يبني Opportunity من بيانات حية لعملة Solana عبر عنوان الـ mint (أعمق سيولة)."""
     res = _http_json(DEXSCREENER_URL + mint)
     pairs = [p for p in (res or {}).get("pairs") or [] if p.get("chainId") == "solana"]
+    LAST_DEX_PAIRS[mint] = pairs   # نفس الاستجابة، ليعرف live_feed هل أعمق مجمّع خامل
     if not pairs:
         print(f"[بيانات] لا توجد أزواج Solana للعنوان {mint[:8]}...")
         return None

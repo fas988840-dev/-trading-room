@@ -34,6 +34,9 @@ OUT_FILE = os.path.join(live_feed.HERE, "dashboard.html")
 DISPLAY_LOG = os.path.join(live_feed.HERE, "dashboard_prices.csv")   # أسعار للعرض فقط، لا يقرؤها أي قرار
 DISPLAY_MIN_LIQUIDITY = 50_000.0
 PORT = 8765
+STOP_FILE = os.path.join(live_feed.HERE, tr.STOP_FILE_NAME)          # نفس الملف الذي يقرؤه emergency_stop_active
+INTENT_FILE = os.path.join(live_feed.HERE, "live_start_intent.txt")   # تسجيل نية فقط؛ لا يشغّل شيئاً
+LIVE_COMMAND = "python run_live.py --i-understand --loop 300"
 CHART_DAYS = 7
 MAX_POINTS = 600
 AGENT_NAMES = {"whale": "الحيتان", "meme": "الحجم والزخم", "news": "الأخبار", "technical": "التحليل الفني",
@@ -202,7 +205,8 @@ def action_text(action: str) -> str:
     return "✓ دخول (محاكاة)" if action == "ENTER" else "✕ تجاهل" if action == "IGNORE" else escape(action)
 
 
-def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] = None, refresh: bool = False) -> str:
+def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] = None, refresh: bool = False,
+          interactive: bool = False) -> str:
     cfg = room.cfg if room else tr.TradingConfig()
     now = now or datetime.now(timezone.utc)
     prices = [r for r in read_csv(live_feed.PRICE_LOG) if r["when"] >= now - timedelta(days=CHART_DAYS)]
@@ -270,6 +274,7 @@ def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] =
     return PAGE.format(
         refresh='<meta http-equiv="refresh" content="60">' if refresh else "",
         status=status + (" · ⛔ STOP.txt مفعّل" if stop else ""),
+        controls=controls_section(interactive), rules=rules_section(),
         updated=clock(now), last=clock(last) if last else "—", tiles=tiles, charts=charts, scores=scores,
         whales=table(["الوقت", "النوع", "العملة", "الكمية", "القيمة", "المحفظة", "المعاملة"], whale_rows,
                      "لا صفقات كبيرة مسجلة بعد. تظهر هنا من 10 SOL أو 1000 دولار فأعلى."),
@@ -293,7 +298,8 @@ header{{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline}}h1{{font-
 .badge{{border:1px solid var(--axis);border-radius:99px;padding:1px 12px;font-size:13px}}.meta,.sub,.note,.label,.empty,.range{{color:var(--ink2);font-size:13px}}
 .meta{{flex-basis:100%}}.sub{{margin:0 0 8px}}.empty{{margin:4px 0}}
 .card,.tile{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-width:0}}
-.warn{{border-inline-start:4px solid #fbb315}}.tiles{{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}}
+.warn{{border-inline-start:4px solid #fbb315}}
+button{{font:inherit;padding:8px 14px;margin:4px 0;border-radius:8px;border:1px solid var(--axis);background:var(--card);color:var(--ink);cursor:pointer}}.tiles{{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}}
 .two{{display:grid;gap:14px;align-items:start;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}}.value{{font-size:26px;font-weight:650}}
 .plot{{position:relative}}svg{{display:block;width:100%;height:auto;overflow:visible;touch-action:pan-y;outline-offset:4px}}
 .grid{{stroke:var(--line)}}.tick{{fill:var(--ink2);font-size:12px}}.line{{fill:none;stroke:var(--series);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}}
@@ -309,6 +315,7 @@ th,td{{text-align:start;padding:7px 10px;border-bottom:1px solid var(--line);whi
 </style></head><body><main>
 <header><h1>لوحة المتابعة</h1><span class="badge">محاكاة ومراقبة فقط · لا أوامر حقيقية</span>
 <div class="meta">{status} · آخر فحص {last} · بُنيت الصفحة {updated}</div></header>
+{controls}{rules}
 <div class="card warn">القواعد الحالية خسرت في الاختبار التاريخي على سنتين (SOL وJUP) وكانت أسوأ من الاحتفاظ بالعملة. قرارات هذه اللوحة للتعلّم، وليست توصية شراء.</div>
 <div class="tiles">{tiles}</div><div class="two">{charts}</div><div class="two">{scores}</div>
 <section class="card"><h2>صفقات الحيتان</h2><p class="sub">للعرض فقط ولا تدخل في القرار. قد تكون المحفظة بوتاً أو منصة.</p>{whales}</section>
@@ -335,6 +342,80 @@ document.querySelectorAll('svg[data-points]').forEach(function(svg){{
 
 
 # ============================================================
+# تجهيز التداول الحقيقي: عرض وتحكم محلي فقط. لا يشغّل run_live.py ولا يرسل أوامر،
+# ولا يطلب مفتاح المحفظة ولا يقبله. اللوحة لا تستورد وحدات التوقيع.
+# ============================================================
+
+def stop_path() -> str:
+    return STOP_FILE
+
+
+def record_start_intent() -> None:
+    """يسجّل أن المستخدم ضغط «تجهيز التشغيل». لا يبدأ التداول الحقيقي."""
+    with open(INTENT_FILE, "w", encoding="utf-8") as fh:
+        fh.write(live_feed.now_iso() + "\n")
+
+
+def create_stop_file() -> None:
+    """ينشئ STOP.txt: يمنع الدخول الجديد فقط، ولا يبيع المراكز المفتوحة."""
+    with open(stop_path(), "a", encoding="utf-8"):
+        pass
+
+
+def controls_section(interactive: bool) -> str:
+    cfg = tr.TradingConfig()
+    stopped = os.path.exists(stop_path())
+    intent = ""
+    if os.path.exists(INTENT_FILE):
+        with open(INTENT_FILE, encoding="utf-8", errors="replace") as fh:
+            intent = fh.readline().strip()[:40]
+    status = "⛔ STOP.txt موجود: الدخول الجديد ممنوع" if stopped else "STOP.txt غير موجود"
+    if interactive:
+        buttons = (
+            '<form method="post" action="/control/prepare-start" style="display:inline">'
+            '<button type="submit">تجهيز تشغيل التداول الحقيقي</button></form> '
+            '<form method="post" action="/control/stop" style="display:inline">'
+            '<button type="submit">إيقاف الدخول الجديد (STOP.txt)</button></form>')
+    else:
+        buttons = ('<p class="sub">الأزرار تعمل فقط عند فتح اللوحة من '
+                   '<bdi dir="ltr">http://127.0.0.1:8765</bdi> أثناء <bdi dir="ltr">python dashboard.py --loop 300</bdi>.</p>')
+    intent_line = f'<p class="sub">آخر طلب تجهيز مسجّل: {escape(intent)} (UTC). لم يبدأ أي تداول.</p>' if intent else ""
+    return (
+        '<section class="card warn"><h2>التداول الحقيقي: مجهّز ولم يبدأ</h2>'
+        f'<p class="sub">الحالة: {escape(status)} · اللوحة نفسها تعمل بالمحاكاة دائماً.</p>'
+        + buttons + intent_line +
+        '<p class="sub">زر التجهيز يسجّل الطلب فقط: لا يشغّل <bdi dir="ltr">run_live.py</bdi> ولا يرسل أي أمر شراء أو بيع. '
+        'زر الإيقاف ينشئ <bdi dir="ltr">STOP.txt</bdi> فيمنع الدخول الجديد فقط، ولا يبيع المراكز المفتوحة.</p>'
+        '<p class="sub">التشغيل الحقيقي يبدأ فقط من جهازك في الطرفية:</p>'
+        f'<pre dir="ltr" style="white-space:pre-wrap">{escape(LIVE_COMMAND)}</pre>'
+        f'<p class="sub">ثم يكتب عبارة التأكيد <bdi dir="ltr">{escape("I_ACCEPT_REAL_LOSSES")}</bdi> ويُدخل المفتاح السري '
+        'في الطرفية بإدخال مخفي فقط. لا تكتب المفتاح السري في هذه الصفحة أو في أي محادثة.</p>'
+        '<p class="sub">تحذير: لم يُجرَّب الشراء والبيع الحقيقيان على الشبكة، وقد تخسر المبلغ كاملاً. '
+        'القواعد الحالية خسرت في الاختبار التاريخي.</p></section>')
+
+
+def rules_section() -> str:
+    """الرافعة والوقف المتحرك والوكلاء كما هي في الكود، بلا اختراع."""
+    cfg = tr.TradingConfig()
+    agents = "، ".join(f"{escape(AGENT_NAMES[k])} {ltr(f'{cfg.weights[k] * 100:.0f}%')}" for k, _ in
+                       [(k, None) for k in AGENT_NAMES])
+    return (
+        '<div class="two"><section class="card"><h2>الرافعة المالية</h2>'
+        f'<p class="sub">سقف الأصول الرئيسية {ltr(f"{cfg.max_leverage_main:.1f}x")}، '
+        f'وعملات الميم {ltr(f"{cfg.max_leverage_meme:.1f}x")} (ممنوعة). '
+        f'عند رافعة أكبر من 1x يُخفَّض حجم الصفقة {ltr(f"{cfg.leverage_size_haircut * 100:.0f}%")}.</p>'
+        '<p class="sub">التنفيذ الحقيقي spot فقط: يرفض أي رافعة أكبر من 1x، ولا توجد منصة عقود دائمة أو رافعة حقيقية موصولة.</p></section>'
+        '<section class="card"><h2>الوقف المتحرك</h2>'
+        f'<p class="sub">وقف خسارة أولي {ltr(f"{cfg.initial_stop_pct * 100:.0f}%")} تحت سعر الدخول.</p>'
+        f'<p class="sub">عند ربح {ltr(f"{cfg.breakeven_trigger_pct * 100:.0f}%")} ينتقل الوقف إلى سعر الدخول (تأمين).</p>'
+        f'<p class="sub">بعد التأمين يتبع الوقف أعلى قمة بمسافة {ltr(f"{cfg.trail_pct * 100:.0f}%")} ولا ينزل أبداً.</p>'
+        '<p class="sub">يُفحص الوقف مرة كل دورة، ويتوقف إذا أُغلق البرنامج.</p></section></div>'
+        '<section class="card"><h2>وكلاء التداول</h2>'
+        f'<p class="sub">سبعة وكلاء يعطون درجات مرجّحة، والدخول يحتاج {ltr(f"{cfg.entry_threshold:.0f}")} من 100: {agents}.</p>'
+        '<p class="sub">وكيل الحيتان وزنه موجود، لكن أحداث الحيتان للعرض فقط وغير موصولة بالقرار، فدرجته ثابتة 40 حالياً.</p></section>')
+
+
+# ============================================================
 # التشغيل
 # ============================================================
 
@@ -344,20 +425,56 @@ def write_page(page: str) -> None:
     os.replace(OUT_FILE + ".tmp", OUT_FILE)
 
 
+def _local_request(handler: http.server.BaseHTTPRequestHandler) -> bool:
+    """يقبل الطلب فقط إذا كان موجهاً لهذا الجهاز (يمنع DNS rebinding) ومن صفحة اللوحة نفسها."""
+    port = handler.server.server_address[1]
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    if (handler.headers.get("Host") or "").lower() not in hosts:
+        return False
+    origin = handler.headers.get("Origin")
+    if origin is not None and origin.lower() not in {f"http://{h}" for h in hosts}:
+        return False
+    return True
+
+
 def start_server(state: dict, port: int = PORT) -> Optional[http.server.ThreadingHTTPServer]:
-    """يقدّم الصفحة من الذاكرة فقط، لهذا الجهاز فقط. لا يقدّم أي ملف (keys.txt في المجلد نفسه)."""
+    """يقدّم الصفحة من الذاكرة فقط، لهذا الجهاز فقط. لا يقدّم أي ملف (keys.txt في المجلد نفسه).
+
+    POST المحلي الوحيد: /control/stop ينشئ STOP.txt، و/control/prepare-start يسجّل نية فقط.
+    لا يشغّل التداول الحقيقي ولا يقرأ أي مفتاح."""
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path != "/":
-                self.send_error(404)
-                return
-            body = state["page"].encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+        def _send(self, code: int, body: bytes = b"", kind: str = "text/html; charset=utf-8"):
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            if body:
+                self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path != "/" or not _local_request(self):
+                self.send_error(404)
+                return
+            self._send(200, state["page"].encode("utf-8"))
+
+        def do_POST(self):
+            # لا يُقرأ جسم الطلب إطلاقاً، فلا يمكن إدخال مفتاح أو أي بيانات عبر الصفحة.
+            if not _local_request(self) or self.path not in ("/control/stop", "/control/prepare-start"):
+                self.send_error(404)
+                return
+            if self.path == "/control/stop":
+                create_stop_file()
+            else:
+                record_start_intent()
+            rebuild = state.get("rebuild")
+            if rebuild:
+                state["page"] = rebuild()
+                write_page(state["page"])
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def log_message(self, *_args):
             pass
@@ -383,7 +500,9 @@ def main(argv: List[str]) -> int:
     cfg.paper_mode = True          # مفروض دائماً
     notifier = tr.Notifier()
     room = tr.ChiefOrchestrator(cfg, notifier)
-    state = {"page": build(room, refresh=True)}
+    def rebuild() -> str:
+        return build(room, refresh=True, interactive=True)
+    state = {"page": rebuild(), "rebuild": rebuild}
     server = start_server(state)
     if server:
         print(f"اللوحة: http://127.0.0.1:{PORT}")
@@ -396,7 +515,7 @@ def main(argv: List[str]) -> int:
                     scan()
                 except Exception as exc:  # noqa: BLE001 - فشل فحص لا يوقف اللوحة
                     print(f"[لوحة] فشل فحص {name}: {type(exc).__name__}: {tr.redact_secrets(exc)}")
-                state["page"] = build(room, refresh=True)
+                state["page"] = rebuild()
                 write_page(state["page"])
             time.sleep(interval)
     except KeyboardInterrupt:
