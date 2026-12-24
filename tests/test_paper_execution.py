@@ -147,9 +147,11 @@ class EmergencyStopRegressionTests(unittest.TestCase):
 
     @patch.object(tr, "emergency_stop_active", return_value=True)
     def test_orchestrator_ignores_new_opportunity_during_emergency_stop(self, _stop):
+        self.cfg.entry_threshold = 0.0   # لولا الإيقاف لكان القرار دخولاً
         room = tr.ChiefOrchestrator(self.cfg, self.notifier)
         decision = room.evaluate(make_opportunity())
         self.assertEqual(decision.action, "IGNORE")
+        self.assertIn("إيقاف طارئ", decision.reason)
         self.assertEqual(decision.size_sol, 0.0)
         self.assertEqual(room.portfolio.positions, {})
 
