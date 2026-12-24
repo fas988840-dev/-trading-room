@@ -27,6 +27,7 @@ whale_state.json.tmp
 whale_events.csv
 agent_scores.csv
 dashboard.html
+dashboard_prices.csv
 dashboard.html.tmp
 
 # بيانات الاختبار التاريخي المحمّلة

@@ -31,6 +31,8 @@ import trading_room as tr
 import whale_feed
 
 OUT_FILE = os.path.join(live_feed.HERE, "dashboard.html")
+DISPLAY_LOG = os.path.join(live_feed.HERE, "dashboard_prices.csv")   # أسعار للعرض فقط، لا يقرؤها أي قرار
+DISPLAY_MIN_LIQUIDITY = 50_000.0
 PORT = 8765
 CHART_DAYS = 7
 MAX_POINTS = 600
@@ -70,6 +72,42 @@ def number(text) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return value if tr.math.isfinite(value) else None
+
+
+# ============================================================
+# سعر العرض (مستقل عن بيانات القرار)
+# ============================================================
+
+def pick_display_price(pairs: List[dict], mint: str) -> Optional[float]:
+    """سعر أنشط مجمّع (حجم 24 ساعة) تداول خلال الساعة الأخيرة وسيولته كافية.
+
+    القرار يعتمد أعمق مجمّع، وقد يكون خاملاً فيتأخر سعره ويُرفض. هنا نحتاج سعراً حديثاً للعرض فقط.
+    None إن لم يوجد مجمّع مناسب: فراغ في الرسم أصدق من سعر قديم.
+    """
+    best = None
+    for pair in pairs:
+        if pair.get("chainId") != "solana" or (pair.get("baseToken") or {}).get("address") != mint:
+            continue
+        price = number(pair.get("priceUsd"))
+        liquidity = number((pair.get("liquidity") or {}).get("usd")) or 0.0
+        volume = number((pair.get("volume") or {}).get("h24")) or 0.0
+        hour = (pair.get("txns") or {}).get("h1") or {}
+        trades = (number(hour.get("buys")) or 0) + (number(hour.get("sells")) or 0)
+        if price and price > 0 and liquidity >= DISPLAY_MIN_LIQUIDITY and trades > 0:
+            if best is None or volume > best[0]:
+                best = (volume, price)
+    return best[1] if best else None
+
+
+def record_display_prices() -> None:
+    for symbol, mint, _category in live_feed.WATCHLIST:
+        data = tr._http_json(tr.DEXSCREENER_URL + mint) or {}
+        price = pick_display_price(data.get("pairs") or [], mint)
+        if price is None:
+            print(f"[لوحة] لا سعر حديث لعرض {symbol}")
+            continue
+        live_feed.append_csv(DISPLAY_LOG, live_feed.PRICE_FIELDS,
+                             {"time": live_feed.now_iso(), "symbol": symbol, "price": price})
 
 
 # ============================================================
@@ -168,6 +206,8 @@ def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] =
     cfg = room.cfg if room else tr.TradingConfig()
     now = now or datetime.now(timezone.utc)
     prices = [r for r in read_csv(live_feed.PRICE_LOG) if r["when"] >= now - timedelta(days=CHART_DAYS)]
+    display = [r for r in read_csv(DISPLAY_LOG) if r["when"] >= now - timedelta(days=CHART_DAYS)]
+    shown = {r.get("symbol") for r in display}       # مصدر واحد لكل رسم، فلا تظهر قفزات وهمية بين مجمّعين
     decisions, closed = read_csv(live_feed.DECISION_LOG), read_csv(live_feed.CLOSED_LOG)
     agents = {(r.get("symbol"), r["when"]): r for r in read_csv(live_feed.AGENT_LOG)}
     whales = sorted(read_csv(whale_feed.EVENT_LOG), key=lambda r: r["when"])
@@ -190,7 +230,7 @@ def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] =
     tiles += tile("نتيجة المحاكاة", ltr(f"{sum(pnl):+.5f} SOL") if closed else "—", "بأموال وهمية")
 
     latest: Dict[str, dict] = {r.get("symbol", ""): r for r in decisions}
-    charts = "".join(price_chart(s, prices) for s in symbols)
+    charts = "".join(price_chart(s, display if s in shown else prices) for s in symbols)
     scores = ""
     for s in symbols:
         if s in latest:
@@ -200,7 +240,7 @@ def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] =
             scores += score_card(s, row, match, cfg)
         else:
             scores += (f'<section class="card"><h2>آخر قرار: {escape(s)}</h2><p class="empty">لا قرارات بعد. '
-                       'إن تكرر ذلك فبيانات العملة ناقصة وتُرفض قبل التقييم.</p></section>')
+                       'إن تكرر ذلك فأعمق مجمّع للعملة خامل، فتُرفض قبل التقييم. سعرها أعلاه للعرض فقط.</p></section>')
 
     names = {mint: s for s, mint, _ in live_feed.WATCHLIST}
     whale_rows = []
@@ -349,7 +389,8 @@ def main(argv: List[str]) -> int:
         print(f"اللوحة: http://127.0.0.1:{PORT}")
     try:
         while True:
-            for name, scan in (("الأسعار", lambda: live_feed.scan_once(room)),
+            for name, scan in (("أسعار العرض", record_display_prices),
+                               ("السوق", lambda: live_feed.scan_once(room)),
                                ("الحيتان", lambda: whale_feed.scan_once(notifier))):
                 try:
                     scan()
