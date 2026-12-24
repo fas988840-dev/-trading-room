@@ -32,10 +32,16 @@ TX_EXPIRY_S = 180
 LIVE_ENV_VALUE = "I_ACCEPT_REAL_LOSSES"
 LAMPORTS_PER_SOL = jito_sender.LAMPORTS_PER_SOL
 STOP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "STOP.txt")
+# بيع أُرسل ولم يُعرف مصيره بعد، محفوظاً على القرص حتى لا تنساه إعادة التشغيل فترسل بيعاً ثانياً.
+PENDING_SELLS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_pending_sells.json")
 
 
 class LiveTradingBlocked(RuntimeError):
     """يُرفع عند عدم تحقق شروط التنفيذ الحقيقي."""
+
+
+class PendingSellsCorrupt(RuntimeError):
+    """ملف البيوع المعلّقة موجود لكن لا يمكن قراءته."""
 
 
 @dataclass
@@ -74,8 +80,34 @@ class LiveSwapper:
         if not secret:
             raise LiveTradingBlocked("SOLANA_SECRET_KEY غير مضبوط.")
         self._seed, self.address = solana_signer.load_keypair(secret)
-        self._pending_sells = {}        # {mint: بيانات بيع أُرسل ولم يُعرف مصيره بعد}
         self._sent_at = None            # وقت آخر محاولة إرسال؛ None = لم نصل إلى الإرسال
+        self._pending_sells = self._load_pending_sells()   # {mint: بيانات بيع أُرسل ولم يُعرف مصيره بعد}
+
+    def _load_pending_sells(self) -> dict:
+        try:
+            with open(PENDING_SELLS_FILE, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise PendingSellsCorrupt("live_pending_sells.json غير قابل للقراءة؛ راجع المحفظة يدوياً.") from exc
+        if not isinstance(data, dict) or not all(
+                isinstance(v, dict) and {"balance", "sol_before", "amount", "signature", "sent_at"} <= set(v)
+                for v in data.values()):
+            raise PendingSellsCorrupt("live_pending_sells.json بصيغة غير متوقعة؛ راجع المحفظة يدوياً.")
+        return data
+
+    def _save_pending_sells(self) -> None:
+        if not self._pending_sells:
+            try:
+                os.remove(PENDING_SELLS_FILE)
+            except FileNotFoundError:
+                pass
+            return
+        tmp = PENDING_SELLS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(self._pending_sells, fh)
+        os.replace(tmp, PENDING_SELLS_FILE)
 
     # ---------- بوابات الأمان ----------
     def assert_allowed(self, stop_active: bool, size_sol: float = 0.0) -> None:
@@ -178,6 +210,7 @@ class LiveSwapper:
             fill = FillResult(pending["signature"] or "", pending["amount"], 0,
                               self.sol_balance() - pending["sol_before"])
             del self._pending_sells[mint]
+            self._save_pending_sells()
             return fill
         status = None
         if pending["signature"]:
@@ -188,6 +221,7 @@ class LiveSwapper:
         if not (failed or expired):
             raise RuntimeError("بيع سابق ما زال معلّقاً؛ لن يُرسل بيع ثانٍ حتى يُعرف مصيره.")
         del self._pending_sells[mint]
+        self._save_pending_sells()
         return None
 
     # ---------- التنفيذ ----------
@@ -234,6 +268,7 @@ class LiveSwapper:
             if pending["signature"] or self._sent_at is not None:
                 pending["sent_at"] = self._sent_at or time.time()
                 self._pending_sells[mint] = pending
+                self._save_pending_sells()
         if not self._confirm(sig):
             left = self._wait_balance(mint, lambda b: b < balance)
             if left is None:
@@ -241,4 +276,5 @@ class LiveSwapper:
                     f"انتهت مهلة تأكيد البيع {sig} ولم يتغير الرصيد؛ المركز يبقى مفتوحاً. تحقق يدوياً.")
         proceeds = self.sol_balance() - sol_before
         del self._pending_sells[mint]     # بعد قراءة الرصيد: إن فشلت القراءة تحسمه المحاولة القادمة بلا بيع ثانٍ
+        self._save_pending_sells()
         return FillResult(sig, amount, 0, proceeds)

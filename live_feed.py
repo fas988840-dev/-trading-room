@@ -254,45 +254,59 @@ def scan_once(room: ChiefOrchestrator) -> None:
           "| CryptoPanic:", "مفعّل" if KEYS.get("CRYPTOPANIC_TOKEN") else "غير مضبوط")
     kind = "مركز المحاكاة" if room.cfg.paper_mode else "المركز الحقيقي"
     for symbol, mint, category in WATCHLIST:
-        opp = build_opportunity(symbol, mint, category)
-        if opp is None:
-            # بيانات القرار ناقصة (غالباً أعمق مجمّع خامل). المركز المفتوح يبقى مراقباً بسعر حديث.
+        try:
+            _scan_symbol(room, symbol, mint, category, kind)
+        except Exception as exc:  # noqa: BLE001 - خطأ عملة واحدة لا يمنع فحص وقف بقية المراكز
+            print(f"[{symbol}] خطأ في فحص هذه العملة: {type(exc).__name__}: {tr.redact_secrets(str(exc))}")
+            # إن بقي مركز مفتوحاً (مثلاً فشل البيع) أعد فحص وقفه بسعر مجمّع نشط في الدورة نفسها.
             if symbol in room.portfolio.positions:
-                monitor_open_position(room, symbol, mint)
-            else:
-                print(f"[{symbol}] تعذر جلب البيانات")
-            continue
-        log_price(symbol, opp.price)
-        # مرّر كل سعر جديد إلى محرك المحاكاة لمراقبة الوقف والتأمين.
-        if symbol in room.portfolio.positions and deepest_pool_idle(mint):
-            # أعمق مجمّع بلا تداول خلال الساعة وإن بلّغ عن m5: سعره قديم. افحص الوقف بسعر مجمّع نشط فقط.
-            print(f"[{symbol}] أعمق مجمّع خامل (لا صفقات خلال الساعة)؛ فحص وقف المركز بسعر مجمّع نشط.")
-            closed_trade = monitor_open_position(room, symbol, mint)
-            if symbol in room.portfolio.positions:
-                pos = room.portfolio.positions[symbol]
-                print(f"[{symbol}] مراقبة {kind} القائم | الدخول {pos.entry:.8g} | "
-                      f"آخر سعر {pos.last_price:.8g} | الوقف {pos.stop:.8g}")
-            continue
-        closed_trade = room.executor.on_price(symbol, opp.price)
-        if closed_trade is not None:
-            log_closed_trade(closed_trade)
-        print(f"\n### {symbol} @ {opp.price:.6g} | سيولة ${opp.liquidity_usd:,.0f} | "
-              f"انزلاق {round(opp.sell_slippage_pct, 2) if opp.sell_slippage_pct is not None else '؟'}% | "
-              f"top10 {opp.top10_pct if opp.top10_pct is not None else '؟'}%")
+                try:
+                    monitor_open_position(room, symbol, mint)
+                except Exception as exc2:  # noqa: BLE001
+                    print(f"[{symbol}] تعذرت إعادة فحص الوقف: {type(exc2).__name__}: "
+                          f"{tr.redact_secrets(str(exc2))}")
 
-        # لا تفتح مركزاً ثانياً للرمز نفسه، ولا تعاود الدخول في دورة إغلاق المركز.
-        if closed_trade is not None:
-            print(f"[{symbol}] أُغلق {kind} في هذه الدورة؛ تم تخطي إعادة الدخول.")
-            continue
+
+def _scan_symbol(room: ChiefOrchestrator, symbol: str, mint: str, category: str, kind: str) -> None:
+    opp = build_opportunity(symbol, mint, category)
+    if opp is None:
+        # بيانات القرار ناقصة (غالباً أعمق مجمّع خامل). المركز المفتوح يبقى مراقباً بسعر حديث.
+        if symbol in room.portfolio.positions:
+            monitor_open_position(room, symbol, mint)
+        else:
+            print(f"[{symbol}] تعذر جلب البيانات")
+        return
+    log_price(symbol, opp.price)
+    # مرّر كل سعر جديد إلى محرك المحاكاة لمراقبة الوقف والتأمين.
+    if symbol in room.portfolio.positions and deepest_pool_idle(mint):
+        # أعمق مجمّع بلا تداول خلال الساعة وإن بلّغ عن m5: سعره قديم. افحص الوقف بسعر مجمّع نشط فقط.
+        print(f"[{symbol}] أعمق مجمّع خامل (لا صفقات خلال الساعة)؛ فحص وقف المركز بسعر مجمّع نشط.")
+        closed_trade = monitor_open_position(room, symbol, mint)
         if symbol in room.portfolio.positions:
             pos = room.portfolio.positions[symbol]
             print(f"[{symbol}] مراقبة {kind} القائم | الدخول {pos.entry:.8g} | "
                   f"آخر سعر {pos.last_price:.8g} | الوقف {pos.stop:.8g}")
-            continue
+        return
+    closed_trade = room.executor.on_price(symbol, opp.price)
+    if closed_trade is not None:
+        log_closed_trade(closed_trade)
+    print(f"\n### {symbol} @ {opp.price:.6g} | سيولة ${opp.liquidity_usd:,.0f} | "
+          f"انزلاق {round(opp.sell_slippage_pct, 2) if opp.sell_slippage_pct is not None else '؟'}% | "
+          f"top10 {opp.top10_pct if opp.top10_pct is not None else '؟'}%")
 
-        decision = room.evaluate(opp)
-        log_decision(opp, decision)
-        print(f"أخبار: {len(opp.news)} | النتيجة: {decision.action} | الدرجة {decision.weighted_score}")
+    # لا تفتح مركزاً ثانياً للرمز نفسه، ولا تعاود الدخول في دورة إغلاق المركز.
+    if closed_trade is not None:
+        print(f"[{symbol}] أُغلق {kind} في هذه الدورة؛ تم تخطي إعادة الدخول.")
+        return
+    if symbol in room.portfolio.positions:
+        pos = room.portfolio.positions[symbol]
+        print(f"[{symbol}] مراقبة {kind} القائم | الدخول {pos.entry:.8g} | "
+              f"آخر سعر {pos.last_price:.8g} | الوقف {pos.stop:.8g}")
+        return
+
+    decision = room.evaluate(opp)
+    log_decision(opp, decision)
+    print(f"أخبار: {len(opp.news)} | النتيجة: {decision.action} | الدرجة {decision.weighted_score}")
 
 
 def main(argv: List[str]) -> None:

@@ -260,6 +260,39 @@ def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] =
             ltr(f'{value:,.2f} {r.get("currency") or ""}') if value is not None else "—",
             ltr(whale_feed.short(label)) if label == wallet else escape(label), link])
 
+    # المحافظ المتابَعة: عناوين عامة فقط، اكتُشفت من صفقات شراء/بيع كبيرة. عرض فقط.
+    followed = whale_feed.load_state().get("followed") or {}
+    follow_rows, later_rows = [], []
+    by_wallet: Dict[str, List[dict]] = {}
+    for r in whales:
+        by_wallet.setdefault(r.get("wallet") or "", []).append(r)
+    for wallet, info in sorted(followed.items(), key=lambda kv: (kv[1] or {}).get("since") or ""
+                               if isinstance(kv[1], dict) else ""):
+        if not whale_feed.ADDRESS_RE.fullmatch(wallet) or not isinstance(info, dict):
+            continue
+        anchor = info.get("signature") or ""
+        rows = by_wallet.get(wallet, [])
+        idx = next((i for i, r in enumerate(rows) if r.get("signature") == anchor), None)
+        later = rows[idx + 1:] if idx is not None else [r for r in rows if r.get("signature") != anchor]
+        follow_rows.append([
+            f'<a href="https://solscan.io/account/{wallet}" target="_blank" rel="noopener noreferrer">'
+            f'{ltr(whale_feed.short(wallet))}</a>',
+            escape(info.get("since") or "—"), str(len(rows)), str(len(later))])
+        for r in later:
+            mint = r.get("mint") or ""
+            value = number(r.get("value"))
+            later_rows.append((r["when"], [
+                clock(r["when"]), ltr(whale_feed.short(wallet)),
+                escape(whale_feed.ACTIONS.get(r.get("action", ""), r.get("action") or "")),
+                ltr(names.get(mint) or whale_feed.short(mint)),
+                ltr(f'{value:,.2f} {r.get("currency") or ""}') if value is not None else "—"]))
+    later_rows = [row for _, row in sorted(later_rows, key=lambda item: item[0])]   # بترتيب الوقت لا بترتيب المحفظة
+    followed_html = table(["المحفظة", "بداية المتابعة (UTC)", "صفقات مسجلة", "صفقات لاحقة"], follow_rows,
+                          "لا محافظ متابَعة بعد. تُضاف المحفظة عند تسجيل صفقة شراء أو بيع كبيرة لها.")
+    followed_html += '<h2 style="margin-top:12px">صفقات لاحقة للمحافظ المتابَعة</h2>' + table(
+        ["الوقت", "المحفظة", "النوع", "العملة", "القيمة"], later_rows[-20:],
+        "لا صفقات لاحقة مسجلة بعد للمحافظ المتابَعة.")
+
     open_rows = [[escape(p.symbol), ltr(price_text(p.entry)), ltr(price_text(p.last_price)),
                   ltr(f"{(p.last_price / p.entry - 1) * 100:+.2f}%"), ltr(price_text(p.stop))]
                  for p in (room.portfolio.positions.values() if room else [])]
@@ -276,6 +309,7 @@ def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] =
         status=status + (" · ⛔ STOP.txt مفعّل" if stop else ""),
         controls=controls_section(interactive), rules=rules_section(),
         updated=clock(now), last=clock(last) if last else "—", tiles=tiles, charts=charts, scores=scores,
+        followed=followed_html,
         whales=table(["الوقت", "النوع", "العملة", "الكمية", "القيمة", "المحفظة", "المعاملة"], whale_rows,
                      "لا صفقات كبيرة مسجلة بعد. تظهر هنا من 10 SOL أو 1000 دولار فأعلى."),
         open=table(["العملة", "الدخول", "الآن", "التغير", "الوقف"], open_rows,
@@ -319,6 +353,7 @@ th,td{{text-align:start;padding:7px 10px;border-bottom:1px solid var(--line);whi
 <div class="card warn">القواعد الحالية خسرت في الاختبار التاريخي على سنتين (SOL وJUP) وكانت أسوأ من الاحتفاظ بالعملة. قرارات هذه اللوحة للتعلّم، وليست توصية شراء.</div>
 <div class="tiles">{tiles}</div><div class="two">{charts}</div><div class="two">{scores}</div>
 <section class="card"><h2>صفقات الحيتان</h2><p class="sub">للعرض فقط ولا تدخل في القرار. قد تكون المحفظة بوتاً أو منصة.</p>{whales}</section>
+<section class="card"><h2>متابعة محافظ الحيتان</h2><p class="sub">للعرض فقط ولا تدخل في القرار. عناوين عامة فقط؛ قد تكون المحفظة بوتاً أو منصة.</p>{followed}</section>
 <div class="two"><section class="card"><h2>مراكز المحاكاة المفتوحة</h2>{open}</section><section class="card"><h2>صفقات المحاكاة المغلقة</h2>{closed}</section></div>
 <section class="card wide"><h2>آخر القرارات</h2>{decisions}</section>
 </main><script>
