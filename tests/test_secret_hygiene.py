@@ -81,7 +81,8 @@ class SecretOutputTests(unittest.TestCase):
 class GitHygieneTests(unittest.TestCase):
     SECRET_FILES = ["keys.txt", "keys_backup.txt", ".env", ".env.local", "id.json", "my-keypair.json",
                     "wallet.json", "a.pem", "a.key", "secrets/x", "live_positions.json",
-                    "live_positions.json.tmp", "closed_trades_live.csv", "decisions_v2.csv", "price_history.csv"]
+                    "live_positions.json.tmp", "closed_trades_live.csv", "decisions_v2.csv", "price_history.csv",
+                    "whales.txt", "whale_state.json", "whale_state.json.tmp", "whale_events.csv"]
 
     def test_secret_files_are_ignored(self):
         for name in self.SECRET_FILES:

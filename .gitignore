@@ -21,3 +21,7 @@ live_positions.json.tmp
 price_history.csv
 decisions*.csv
 closed_trades*.csv
+whales.txt
+whale_state.json
+whale_state.json.tmp
+whale_events.csv
