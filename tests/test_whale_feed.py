@@ -82,6 +82,9 @@ class MonitorTests(unittest.TestCase):
             p = patch.object(wf, name, os.path.join(tmp.name, file))
             p.start()
             self.addCleanup(p.stop)
+        env = patch.dict(os.environ, {"SOLANA_RPC_URL": "https://rpc.test/"})
+        env.start()
+        self.addCleanup(env.stop)
         self.notifier = MagicMock()
 
     def write(self, path, text):
@@ -114,6 +117,25 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(wf.load_state()["wallets"][W], "S2")               # S3 فشلت: يُعاد لاحقاً
         with open(wf.EVENT_LOG, encoding="utf-8") as fh:
             self.assertEqual(len(fh.readlines()), 3)
+
+    def test_transaction_failing_twice_is_skipped_with_notice(self):
+        self.write(wf.WHALES_FILE, W)
+        responses = {"getSignaturesForAddress": [{"signature": "BAD", "err": None}]}
+        self.assertIn("يُعاد جلبها", self.scan(responses))
+        self.assertNotIn(W, wf.load_state()["wallets"])
+        self.assertIn("BAD", self.scan(responses))
+        self.assertEqual(wf.load_state()["wallets"][W], "BAD")
+
+    def test_version_1_transactions_are_requested(self):
+        self.write(wf.WHALES_FILE, W)
+        self.scan({"getSignaturesForAddress": [{"signature": "S1", "err": None}], "getTransaction": tx()})
+        params = next(p for m, p in self.calls if m == "getTransaction")
+        self.assertEqual(params[1]["maxSupportedTransactionVersion"], 1)
+
+    def test_holders_skipped_without_private_rpc(self):
+        os.environ.pop("SOLANA_RPC_URL")
+        self.assertIn("يلزم HELIUS_API_KEY", self.scan({}))
+        self.assertEqual(self.calls, [])
 
     def test_rpc_failure_keeps_position(self):
         self.write(wf.WHALES_FILE, W)
@@ -150,7 +172,7 @@ class MonitorTests(unittest.TestCase):
     def test_corrupt_state_starts_fresh(self):
         for text in ("{bad", "[]", '{"wallets": 3}'):
             self.write(wf.STATE_FILE, text)
-            self.assertEqual(wf.load_state(), {"wallets": {}, "holders": {}})
+            self.assertEqual(wf.load_state(), {"wallets": {}, "holders": {}, "failed": {}})
 
 
 class IsolationTests(unittest.TestCase):

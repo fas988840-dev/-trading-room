@@ -43,6 +43,7 @@ MAX_TX_PER_WALLET = 10       # أحدث المعاملات لكل محفظة ف�
 HOLDER_CHANGE_PCT = 0.1      # أصغر تغيّر لحامل واحد يُعرض (% من المعروض)
 SOL_NOISE = 0.01             # رسوم وإيجار حسابات، لا تُعد مقابل صفقة
 USD_NOISE = 0.01
+MAX_TX_VERSION = 1           # الشبكة تستخدم الإصدار 1؛ القيمة 0 تجعل RPC يرفض تلك المعاملات
 
 WHALES_FILE = os.path.join(live_feed.HERE, "whales.txt")
 STATE_FILE = os.path.join(live_feed.HERE, "whale_state.json")
@@ -96,7 +97,7 @@ def load_state() -> dict:
         state = {}
     if not isinstance(state, dict):
         state = {}
-    for key in ("wallets", "holders"):
+    for key in ("wallets", "holders", "failed"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
     return state
@@ -200,10 +201,13 @@ def check_wallet(wallet: str, label: str, state: dict, watched: Dict[str, str], 
         signature = item["signature"]
         if item.get("err") is None:
             tx = rpc("getTransaction", [signature, {"encoding": "jsonParsed",
-                                                    "maxSupportedTransactionVersion": 0}])
-            if tx is None:
-                print(f"[{label}] تعذر جلب معاملة؛ يُستأنف منها في الفحص القادم")
+                                                    "maxSupportedTransactionVersion": MAX_TX_VERSION}])
+            if tx is None and state["failed"].get(wallet) != signature:
+                state["failed"][wallet] = signature
+                print(f"[{label}] تعذر جلب معاملة؛ يُعاد جلبها في الفحص القادم")
                 break
+            if tx is None:              # فشلت مرتين: نتخطاها حتى لا تتوقف متابعة المحفظة عندها
+                print(f"[{label}] تعذر جلب معاملة مرتين فتُخطيت، راجعها يدوياً: {signature}")
             try:
                 event = classify(tx, wallet)
             except (KeyError, IndexError, TypeError, ValueError):
@@ -235,6 +239,9 @@ def report_event(event: dict, wallet: str, label: str, signature: str,
 # ============================================================
 
 def check_holders(symbol: str, mint: str, state: dict) -> None:
+    if "SOLANA_RPC_URL" not in os.environ:
+        print(f"[{symbol}] أكبر الحاملين: يلزم HELIUS_API_KEY في keys.txt (الخادم العام يرفض هذا الاستعلام)")
+        return
     largest = rpc("getTokenLargestAccounts", [mint])
     supply = rpc("getTokenSupply", [mint])
     try:
