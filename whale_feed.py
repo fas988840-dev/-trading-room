@@ -8,8 +8,10 @@ whale_feed.py
 - لا يطلب مفتاح محفظة، ولا يستخدم إلا طرق RPC للقراءة المذكورة في READ_ONLY_METHODS.
 
 ماذا يراقب:
-1) المحافظ التي تكتبها في whales.txt: شراء/بيع كبير يُستنتج من تغيّر أرصدتها داخل المعاملة.
-2) أكبر حاملي عملات WATCHLIST (من live_feed.py): تغيّر الحيازة بين فحصين. هذا مؤشر غير مباشر
+1) اكتشاف تلقائي (الافتراضي، بلا قائمة عناوين): أي محفظة تشتري أو تبيع كمية كبيرة من عملات WATCHLIST.
+   لا يشمل SOL لأن معاملاته أكثر من أن تُقرأ بهذه الطريقة.
+2) المحافظ التي تكتبها في whales.txt (اختياري): شراء/بيع كبير لأي عملة، من تغيّر أرصدتها داخل المعاملة.
+3) أكبر حاملي عملات WATCHLIST (من live_feed.py): تغيّر الحيازة بين فحصين. هذا مؤشر غير مباشر
    (proxy)، فقد يكون الحساب منصة أو مجمّع سيولة، وليس دليلاً على شراء أو بيع.
 
 صيغة whales.txt، سطر لكل محفظة (العنوان العام فقط، لا المفتاح السري أبداً):
@@ -40,6 +42,7 @@ import trading_room as tr
 MIN_SOL = 10.0               # أصغر صفقة تُعرض إن كان المقابل SOL
 MIN_USD = 1000.0             # أصغر صفقة تُعرض إن كان المقابل USDC/USDT
 MAX_TX_PER_WALLET = 10       # أحدث المعاملات لكل محفظة في كل فحص (كل معاملة طلب RPC)
+MAX_TX_PER_TOKEN = 40        # الاكتشاف التلقائي: أحدث المعاملات الناجحة لكل عملة في كل فحص
 HOLDER_CHANGE_PCT = 0.1      # أصغر تغيّر لحامل واحد يُعرض (% من المعروض)
 SOL_NOISE = 0.01             # رسوم وإيجار حسابات، لا تُعد مقابل صفقة
 USD_NOISE = 0.01
@@ -97,7 +100,7 @@ def load_state() -> dict:
         state = {}
     if not isinstance(state, dict):
         state = {}
-    for key in ("wallets", "holders", "failed"):
+    for key in ("wallets", "holders", "failed", "tokens"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
     return state
@@ -115,7 +118,7 @@ def short(address: str) -> str:
 
 
 # ============================================================
-# 1) معاملات المحافظ
+# 2) معاملات المحافظ
 # ============================================================
 
 def balance_changes(tx: dict, wallet: str) -> Tuple[float, float, Dict[str, float]]:
@@ -222,6 +225,50 @@ def check_wallet(wallet: str, label: str, state: dict, watched: Dict[str, str], 
         print(f"[{label}] لا صفقات كبيرة جديدة ({len(signatures)} معاملة)")
 
 
+# ============================================================
+# 1) الاكتشاف التلقائي: صفقات كبيرة على عملة، أياً كانت المحفظة
+# ============================================================
+
+def find_trade(tx: dict, mint: str) -> Optional[Tuple[str, dict]]:
+    """(المحفظة، الصفقة) لأول موقّع اشترى العملة أو باعها. دافع الرسوم قد يكون وسيطاً، فنفحص كل الموقّعين."""
+    for key in tx["transaction"]["message"]["accountKeys"]:
+        if key.get("signer"):
+            event = classify(tx, key["pubkey"])
+            if event and event["mint"] == mint and event["action"] in ("buy", "sell"):
+                return key["pubkey"], event
+    return None
+
+
+def check_token(symbol: str, mint: str, state: dict, known: Dict[str, str], notifier) -> None:
+    last = state["tokens"].get(mint)
+    signatures = rpc("getSignaturesForAddress", [mint, {"limit": 1000, **({"until": last} if last else {})}])
+    if signatures is None:
+        print(f"[{symbol}] تعذر جلب معاملات العملة")
+        return
+    good = [s for s in signatures if s.get("err") is None]
+    batch = good[:MAX_TX_PER_TOKEN]
+    failed = shown = 0
+    for item in reversed(batch):        # من الأقدم إلى الأحدث
+        tx = rpc("getTransaction", [item["signature"], {"encoding": "jsonParsed",
+                                                        "maxSupportedTransactionVersion": MAX_TX_VERSION}])
+        try:
+            trade = find_trade(tx, mint)
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            failed += 1
+            continue
+        # محافظ whales.txt تُعرض في قسمها، فلا نكررها هنا
+        if trade and trade[0] not in known and is_notable(trade[1], set()):
+            shown += 1
+            wallet, event = trade
+            report_event(event, wallet, wallet, item["signature"], item.get("blockTime"), {mint: symbol},
+                         notifier.send if last else print)
+    if signatures:
+        state["tokens"][mint] = signatures[0]["signature"]
+    print(f"[{symbol}] صفقات كبيرة: {shown} | قُرئت {len(batch) - failed} معاملة من {len(good)}")
+    if last and len(good) > len(batch):
+        print("   لم تُقرأ كل المعاملات؛ قلّل مدة --loop أو ارفع MAX_TX_PER_TOKEN")
+
+
 def report_event(event: dict, wallet: str, label: str, signature: str,
                  block_time: Optional[int], watched: Dict[str, str], output) -> None:
     when = (datetime.fromtimestamp(block_time, timezone.utc).isoformat(timespec="seconds")
@@ -235,7 +282,7 @@ def report_event(event: dict, wallet: str, label: str, signature: str,
 
 
 # ============================================================
-# 2) أكبر الحاملين (مؤشر غير مباشر)
+# 3) أكبر الحاملين (مؤشر غير مباشر)
 # ============================================================
 
 def check_holders(symbol: str, mint: str, state: dict) -> None:
@@ -281,8 +328,10 @@ def scan_once(notifier) -> None:
     whales = load_whales()
     watched = {mint: symbol for symbol, mint, _ in live_feed.WATCHLIST}
     state = load_state()
-    if not whales:
-        print("لا محافظ للمراقبة: أضف عناوينها في whales.txt")
+    for mint, symbol in watched.items():
+        if mint != WSOL:
+            check_token(symbol, mint, state, whales, notifier)
+            save_state(state)
     for wallet, label in whales.items():
         check_wallet(wallet, label, state, watched, notifier)
         save_state(state)

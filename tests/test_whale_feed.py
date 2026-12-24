@@ -86,6 +86,9 @@ class MonitorTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.notifier = MagicMock()
+        p = patch.object(wf, "check_token")        # له اختبارات مستقلة أدناه
+        p.start()
+        self.addCleanup(p.stop)
 
     def write(self, path, text):
         with open(path, "w", encoding="utf-8") as fh:
@@ -172,7 +175,69 @@ class MonitorTests(unittest.TestCase):
     def test_corrupt_state_starts_fresh(self):
         for text in ("{bad", "[]", '{"wallets": 3}'):
             self.write(wf.STATE_FILE, text)
-            self.assertEqual(wf.load_state(), {"wallets": {}, "holders": {}, "failed": {}})
+            self.assertEqual(wf.load_state(), {"wallets": {}, "holders": {}, "failed": {}, "tokens": {}})
+
+
+class DiscoveryTests(unittest.TestCase):
+    def run_check(self, signatures, get_tx, last=None, known=None):
+        state = {"tokens": {JUP: last} if last else {}}
+        self.notifier = MagicMock()
+        self.calls = []
+
+        def fake(method, params):
+            self.calls.append((method, params))
+            return signatures if method == "getSignaturesForAddress" else get_tx(params[0])
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(wf, "EVENT_LOG", os.path.join(tmp, "e.csv")), \
+             patch.object(tr, "_rpc", side_effect=fake), contextlib.redirect_stdout(buf):
+            wf.check_token("JUP", JUP, state, known or {}, self.notifier)
+        return buf.getvalue(), state
+
+    @staticmethod
+    def signed(t, *signers):
+        for k in t["transaction"]["message"]["accountKeys"]:
+            k["signer"] = k["pubkey"] in signers
+        return t
+
+    def test_finds_trader_behind_fee_payer(self):
+        t = self.signed(tx(-50, {JUP: (0, 100)}, payer=False), W, OTHER)
+        wallet, event = wf.find_trade(t, JUP)
+        self.assertEqual((wallet, event["action"], event["value"]), (W, "buy", 50))
+        self.assertIsNone(wf.find_trade(t, MEME))
+        self.assertIsNone(wf.find_trade(self.signed(t, OTHER), JUP))
+
+    def test_reports_only_large_trades_and_alerts_only_on_new(self):
+        txs = {"BIG": self.signed(tx(50, {JUP: (100, 0)}), W), "SMALL": self.signed(tx(-1, {JUP: (0, 2)}), W),
+               "MOVE": self.signed(tx(0, {JUP: (0, 9999)}), W)}
+        sigs = [{"signature": s, "err": None} for s in txs] + [{"signature": "BAD", "err": {"x": 1}}]
+        out, state = self.run_check(sigs, txs.get)
+        self.assertIn("بيع 100.0000 JUP مقابل 50.00 SOL", out)
+        self.assertIn("صفقات كبيرة: 1 | قُرئت 3 معاملة من 3", out)
+        self.notifier.send.assert_not_called()
+        self.assertEqual(state["tokens"][JUP], "BIG")
+        self.run_check(sigs, txs.get, last="OLD")
+        self.assertEqual(self.calls[0][1][1]["until"], "OLD")
+        self.notifier.send.assert_called_once()
+        self.run_check(sigs, txs.get, last="OLD", known={W: "x"})
+        self.notifier.send.assert_not_called()
+
+    def test_gap_and_fetch_failures_are_disclosed(self):
+        sigs = [{"signature": str(i), "err": None} for i in range(wf.MAX_TX_PER_TOKEN + 5)]
+        out, _ = self.run_check(sigs, lambda s: None, last="OLD")
+        self.assertIn(f"قُرئت 0 معاملة من {len(sigs)}", out)
+        self.assertIn("لم تُقرأ كل المعاملات", out)
+
+    def test_failed_listing_keeps_position(self):
+        out, state = self.run_check(None, None, last="OLD")
+        self.assertIn("تعذر", out)
+        self.assertEqual(state["tokens"][JUP], "OLD")
+
+    def test_scan_discovers_without_whales_file_and_skips_sol(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(wf, "check_token") as token, \
+             patch.object(wf, "check_holders"), patch.object(wf, "WHALES_FILE", os.path.join(tmp, "w")), \
+             patch.object(wf, "STATE_FILE", os.path.join(tmp, "s")), contextlib.redirect_stdout(io.StringIO()):
+            wf.scan_once(MagicMock())
+        self.assertEqual([c.args[1] for c in token.call_args_list], [JUP])
 
 
 class IsolationTests(unittest.TestCase):
