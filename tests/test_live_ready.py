@@ -182,17 +182,92 @@ class ExecutorReconcileTests(unittest.TestCase):
         self.sw._wait_balance = MagicMock(return_value=500)
         self.assertEqual(self.sw.buy("M", 0.01, False).out_amount, 500)
 
-    def test_sell_sells_full_actual_balance(self):
+    def test_sell_leaves_tokens_held_before_the_position(self):
         self.sw.token_balance = MagicMock(return_value=1234)
         self.sw.sol_balance = MagicMock(side_effect=[1_000_000_000, 1_010_000_000])
         self.sw._submit = MagicMock(return_value="SIG")
         self.sw._confirm = MagicMock(return_value=True)
         fill = self.sw.sell("M", 5)
-        self.sw._submit.assert_called_once_with("M", le.WSOL_MINT, 1234)
-        self.assertEqual(fill.sol_delta, 10_000_000)
+        self.sw._submit.assert_called_once_with("M", le.WSOL_MINT, 5)
+        self.assertEqual((fill.in_amount, fill.sol_delta), (5, 10_000_000))
+
+    def test_sell_is_capped_at_actual_balance(self):
+        self.sw.token_balance = MagicMock(return_value=3)
+        self.sw.sol_balance = MagicMock(side_effect=[0, 1])
+        self.sw._submit = MagicMock(return_value="SIG")
+        self.sw._confirm = MagicMock(return_value=True)
+        self.sw.sell("M", 5)
+        self.sw._submit.assert_called_once_with("M", le.WSOL_MINT, 3)
+
+    def test_sell_refuses_unknown_amount_or_empty_wallet(self):
+        self.sw._submit = MagicMock()
+        for amount, balance in ((0, 1234), (5, 0)):
+            self.sw.token_balance = MagicMock(return_value=balance)
+            with self.assertRaises(RuntimeError):
+                self.sw.sell("M", amount)
+        self.sw._submit.assert_not_called()
+
+    def _timed_out_sell(self, balance_after):
+        """بيع 5 من رصيد 1234 انتهت مهلة تأكيده، ثم أصبح الرصيد balance_after."""
+        self.sw.token_balance = MagicMock(return_value=1234)
+        self.sw.sol_balance = MagicMock(side_effect=[0, 7])
+        self.sw._submit = MagicMock(return_value="SIG")
+        self.sw._confirm = MagicMock(return_value=False)
+        self.sw._wait_balance = MagicMock(
+            side_effect=lambda mint, done: balance_after if done(balance_after) else None)
+        return self.sw.sell("M", 5)
+
+    def test_timed_out_sell_is_detected_despite_remaining_tokens(self):
+        self.assertEqual(self._timed_out_sell(1229).sol_delta, 7)
+
+    def test_timed_out_sell_that_did_not_land_keeps_position(self):
+        with self.assertRaises(RuntimeError):
+            self._timed_out_sell(1234)
+
+    def _sell_after_lost_confirmation(self, balance_on_retry):
+        self.sw.token_balance = MagicMock(side_effect=[1234, balance_on_retry])
+        self.sw.sol_balance = MagicMock(return_value=0)
+        self.sw._submit = MagicMock(return_value="SIG")
+        self.sw._confirm = MagicMock(side_effect=[OSError("network"), True])
+        with self.assertRaises(OSError):
+            self.sw.sell("M", 5)
+        self.sw.sell("M", 5)
+        return self.sw._submit.call_count
+
+    def test_retry_does_not_sell_twice_if_first_sale_landed(self):
+        self.assertEqual(self._sell_after_lost_confirmation(1229), 1)
+
+    def test_retry_sells_again_if_first_sale_did_not_land(self):
+        self.assertEqual(self._sell_after_lost_confirmation(1234), 2)
+
+    def test_buying_sol_with_sol_is_blocked(self):
+        self.sw._submit = MagicMock()
+        with self.assertRaises(le.LiveTradingBlocked):
+            self.sw.buy(le.WSOL_MINT, 0.01, False)
+        self.sw._submit.assert_not_called()
 
     def test_default_jupiter_host_is_not_lite(self):
         self.assertNotIn("lite-api", le.JUPITER_BASE)
+
+
+class LiveSolSkipTests(unittest.TestCase):
+    def _decide(self, paper, mint):
+        cfg = tr.TradingConfig()
+        cfg.paper_mode = paper
+        cfg.entry_threshold = 0.0                          # يضمن قرار الدخول
+        room = tr.ChiefOrchestrator(cfg, tr.Notifier())
+        room.executor.open_position = MagicMock()
+        opp = make_opportunity()
+        opp.mint = mint
+        with patch.object(tr, "emergency_stop_active", return_value=False):
+            return room.evaluate(opp).action, room.executor.open_position.called
+
+    def test_live_sol_is_skipped_without_raising(self):
+        self.assertEqual(self._decide(False, tr.WSOL_MINT), ("IGNORE", False))
+
+    def test_other_tokens_and_paper_mode_are_unaffected(self):
+        self.assertEqual(self._decide(False, "MINT"), ("ENTER", True))
+        self.assertEqual(self._decide(True, tr.WSOL_MINT), ("ENTER", True))
 
 
 class RunLiveTests(unittest.TestCase):

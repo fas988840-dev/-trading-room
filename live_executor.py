@@ -72,6 +72,7 @@ class LiveSwapper:
         if not secret:
             raise LiveTradingBlocked("SOLANA_SECRET_KEY غير مضبوط.")
         self._seed, self.address = solana_signer.load_keypair(secret)
+        self._unresolved_sells = {}     # {mint: الرصيد قبل بيع لم يتأكد مصيره}
 
     # ---------- بوابات الأمان ----------
     def assert_allowed(self, stop_active: bool, size_sol: float = 0.0) -> None:
@@ -167,6 +168,8 @@ class LiveSwapper:
     # ---------- التنفيذ ----------
     def buy(self, mint: str, size_sol: float, stop_active: bool) -> FillResult:
         self.assert_allowed(stop_active, size_sol)
+        if mint == WSOL_MINT:
+            raise LiveTradingBlocked("لا يمكن شراء SOL بـ SOL.")
         tok_before, sol_before = self.token_balance(mint), self.sol_balance()
         sig = self._submit(WSOL_MINT, mint, int(size_sol * LAMPORTS_PER_SOL))
         if not self._confirm(sig):
@@ -187,15 +190,24 @@ class LiveSwapper:
     def sell(self, mint: str, token_amount: int = 0, stop_active: bool = False) -> FillResult:
         # البيع مسموح مع STOP.txt (الخروج لا يزيد المخاطرة)، لكن تبقى بوابات paper/env.
         self.assert_allowed(False, 0.0)
-        amount = self.token_balance(mint)          # نبيع الرصيد الفعلي كاملاً لا الرقم المخزَّن
+        if token_amount <= 0:
+            raise RuntimeError("كمية المركز غير معروفة؛ لن يُباع رصيد المحفظة كاملاً. راجع المركز يدوياً.")
+        balance = self.token_balance(mint)
+        if balance < self._unresolved_sells.get(mint, 0):
+            # بيع سابق انقطع الاتصال قبل تأكيده لكنه نُفّذ: لا نبيع مرة ثانية من رصيد المستخدم
+            del self._unresolved_sells[mint]
+            return FillResult("", token_amount, 0, 0)
+        amount = min(token_amount, balance)        # كمية المركز فقط؛ ما كان في المحفظة قبله لا يُباع
         if amount <= 0:
             raise RuntimeError("لا يوجد رصيد من العملة في المحفظة للبيع.")
         sol_before = self.sol_balance()
+        self._unresolved_sells[mint] = balance
         sig = self._submit(mint, WSOL_MINT, amount)
         if not self._confirm(sig):
-            left = self._wait_balance(mint, lambda b: b < amount)
+            left = self._wait_balance(mint, lambda b: b < balance)
             if left is None:
                 raise RuntimeError(
                     f"انتهت مهلة تأكيد البيع {sig} ولم يتغير الرصيد؛ المركز يبقى مفتوحاً. تحقق يدوياً.")
+        del self._unresolved_sells[mint]
         proceeds = self.sol_balance() - sol_before
         return FillResult(sig, amount, 0, proceeds)
