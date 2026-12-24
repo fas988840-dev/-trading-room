@@ -78,6 +78,8 @@ DECISION_LOG = os.path.join(HERE, "decisions_v2.csv")   # ملف جديد حتى
 PRICE_FIELDS = ["time", "symbol", "price"]
 DECISION_FIELDS = ["time", "symbol", "action", "score", "reason", "price",
                    "liquidity_usd", "top10_pct", "sell_slippage_pct", "data_source"]
+AGENT_LOG = os.path.join(HERE, "agent_scores.csv")      # درجات الوكلاء لكل قرار (للوحة المتابعة)
+AGENT_KEYS = ["whale", "meme", "news", "technical", "leverage", "portfolio", "risk"]   # بترتيب الغرفة
 CLOSED_LOG = os.path.join(HERE, "closed_trades_paper.csv")
 CLOSED_FIELDS = ["time", "symbol", "entry", "exit_price", "pnl_pct", "pnl_sol", "leverage", "reason"]
 
@@ -110,6 +112,10 @@ def log_decision(opp: Opportunity, decision) -> None:
         "liquidity_usd": round(opp.liquidity_usd), "top10_pct": opp.top10_pct,
         "sell_slippage_pct": opp.sell_slippage_pct, "data_source": opp.data_source,
     })
+    if len(decision.reports) == len(AGENT_KEYS):      # فارغة عند الإيقاف الطارئ
+        append_csv(AGENT_LOG, ["time", "symbol"] + AGENT_KEYS, {
+            "time": now_iso(), "symbol": opp.symbol,
+            **{key: rep.score for key, rep in zip(AGENT_KEYS, decision.reports)}})
 
 
 def log_closed_trade(trade) -> None:

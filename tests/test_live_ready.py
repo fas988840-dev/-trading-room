@@ -1,5 +1,6 @@
 import base64
 import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -7,6 +8,15 @@ import live_executor as le
 import solana_signer as ss
 import trading_room as tr
 from test_paper_execution import make_opportunity
+
+
+def setUpModule():
+    """لا تلمس الاختبارات ملف live_positions.json الحقيقي على جهاز المستخدم أبداً."""
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    p = patch.object(tr.ExecutionEngine, "LIVE_STATE_FILE", os.path.join(tmp.name, "live.json"))
+    p.start()
+    unittest.addModuleCleanup(p.stop)
 
 
 class SignerTests(unittest.TestCase):
