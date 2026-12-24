@@ -166,6 +166,59 @@ def build_opportunity(symbol: str, mint: str, category: str) -> Optional[Opportu
     return opp
 
 
+
+# ============================================================
+# سعر مراقبة المراكز المفتوحة عندما تُرفض بيانات أعمق مجمّع
+# ============================================================
+
+MONITOR_MIN_LIQUIDITY = 50_000.0
+
+
+def _num(value) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def pick_monitor_price(pairs: List[dict], mint: str) -> Optional[float]:
+    """سعر أنشط مجمّع (حجم 24 ساعة) تداول خلال الساعة الأخيرة وسيولته كافية.
+
+    يُستخدم فقط لفحص وقف الخسارة لمركز مفتوح عندما تتعذر بيانات القرار (أعمق مجمّع خامل).
+    None إن لم يوجد مجمّع حديث: لا نفحص الوقف بسعر قديم.
+    """
+    best = None
+    for pair in pairs:
+        if pair.get("chainId") != "solana" or (pair.get("baseToken") or {}).get("address") != mint:
+            continue
+        price = _num(pair.get("priceUsd"))
+        liquidity = _num((pair.get("liquidity") or {}).get("usd")) or 0.0
+        volume = _num((pair.get("volume") or {}).get("h24")) or 0.0
+        hour = (pair.get("txns") or {}).get("h1") or {}
+        trades = (_num(hour.get("buys")) or 0) + (_num(hour.get("sells")) or 0)
+        if price and price > 0 and liquidity >= MONITOR_MIN_LIQUIDITY and trades > 0:
+            if best is None or volume > best[0]:
+                best = (volume, price)
+    return best[1] if best else None
+
+
+def monitor_open_position(room: ChiefOrchestrator, symbol: str, mint: str):
+    """يمرر سعراً حديثاً من مجمّع نشط إلى فحص الوقف. لا يفتح أي مركز ولا يقيّم دخولاً."""
+    data = tr._http_json(tr.DEXSCREENER_URL + mint) or {}
+    price = pick_monitor_price(data.get("pairs") or [], mint)
+    if price is None:
+        print(f"[{symbol}] مركز مفتوح ولا سعر حديث لفحص الوقف؛ سيُعاد الفحص في الدورة القادمة.")
+        return None
+    closed = room.executor.on_price(symbol, price)
+    if closed is not None:
+        log_closed_trade(closed)
+    pos = room.portfolio.positions.get(symbol)
+    if pos is not None:
+        print(f"[{symbol}] مراقبة المركز القائم بسعر مجمّع نشط {price:.8g} | "
+              f"الدخول {pos.entry:.8g} | الوقف {pos.stop:.8g}")
+    return closed
+
+
 # ============================================================
 # الفحص
 # ============================================================
@@ -183,7 +236,11 @@ def scan_once(room: ChiefOrchestrator) -> None:
     for symbol, mint, category in WATCHLIST:
         opp = build_opportunity(symbol, mint, category)
         if opp is None:
-            print(f"[{symbol}] تعذر جلب البيانات")
+            # بيانات القرار ناقصة (غالباً أعمق مجمّع خامل). المركز المفتوح يبقى مراقباً بسعر حديث.
+            if symbol in room.portfolio.positions:
+                monitor_open_position(room, symbol, mint)
+            else:
+                print(f"[{symbol}] تعذر جلب البيانات")
             continue
         log_price(symbol, opp.price)
         # مرّر كل سعر جديد إلى محرك المحاكاة لمراقبة الوقف والتأمين.
