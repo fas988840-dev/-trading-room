@@ -84,7 +84,7 @@ class LiveFeedMonitoringTests(unittest.TestCase):
     def test_close_cycle_does_not_reenter(self, log_closed, _log_price, build):
         build.return_value = make_opportunity()
         closed = tr.ClosedTrade("SOL", 100.0, 90.0, -10.0, -0.001, 1.0, "stop")
-        room = SimpleNamespace(
+        room = SimpleNamespace(cfg=SimpleNamespace(paper_mode=True), 
             executor=SimpleNamespace(on_price=lambda _s, _p: closed),
             portfolio=SimpleNamespace(positions={}),
             evaluate=unittest.mock.Mock(),
@@ -102,7 +102,7 @@ class LiveFeedMonitoringTests(unittest.TestCase):
     def test_existing_position_is_monitored_without_second_evaluation(self, _log_price, build):
         build.return_value = make_opportunity()
         position = SimpleNamespace(entry=100.0, last_price=101.0, stop=92.0)
-        room = SimpleNamespace(
+        room = SimpleNamespace(cfg=SimpleNamespace(paper_mode=True), 
             executor=SimpleNamespace(on_price=lambda _s, _p: None),
             portfolio=SimpleNamespace(positions={"SOL": position}),
             evaluate=unittest.mock.Mock(),
@@ -130,10 +130,6 @@ class LiveFeedMonitoringTests(unittest.TestCase):
         self.assertIn("95.0", contents)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class EmergencyStopRegressionTests(unittest.TestCase):
     def setUp(self):
         self.cfg = tr.TradingConfig()
@@ -158,10 +154,29 @@ class EmergencyStopRegressionTests(unittest.TestCase):
         self.assertEqual(room.portfolio.positions, {})
 
     def test_existing_paper_position_remains_monitorable_during_stop(self):
-        pos = self.engine.open_position(make_opportunity(), 0.01, 1.0)
+        with patch.object(tr, "emergency_stop_active", return_value=False):   # لا يتأثر بوجود STOP.txt على الجهاز
+            pos = self.engine.open_position(make_opportunity(), 0.01, 1.0)
         with patch.object(tr, "emergency_stop_active", return_value=True):
             closed = self.engine.on_price("SOL", pos.stop - 0.01)
         self.assertIsNotNone(closed)
         self.assertEqual(closed.symbol, "SOL")
         self.assertNotIn("SOL", self.portfolio.positions)
         self.assertEqual(len(self.portfolio.closed), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TipAccountingTests(unittest.TestCase):
+    @patch.object(tr, "emergency_stop_active", return_value=False)
+    def test_closed_pnl_includes_tip(self, _stop):
+        cfg = tr.TradingConfig()
+        portfolio = tr.Portfolio(cfg)
+        engine = tr.ExecutionEngine(cfg, portfolio, tr.Notifier())
+        start_cash = portfolio.cash_sol
+        engine.open_position(make_opportunity(), 0.01, 1.0)
+        trade = engine.close_position("SOL", 100.0, "flat")   # سعر الدخول نفسه
+        tip_sol = cfg.jito_tip_lamports / 1e9
+        self.assertAlmostEqual(trade.pnl_sol, -tip_sol, places=6)
+        self.assertAlmostEqual(portfolio.cash_sol, start_cash - tip_sol, places=9)

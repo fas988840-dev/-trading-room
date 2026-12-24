@@ -3,11 +3,13 @@
 live_feed.py  (الإصدار 2)
 قراءة أسعار وبيانات حقيقية للقراءة فقط وتمريرها إلى غرفة trading_room.py.
 
-- وضع المحاكاة فقط: لا يرسل أي أمر شراء أو بيع، ولا يتصل بأي محفظة.
-- لا يحتوي مفاتيح ولا كلمات سر.
+- تشغيل هذا الملف مباشرةً محاكاة دائماً: لا يرسل أي أمر شراء أو بيع، ولا يتصل بأي محفظة.
+- تنبيه: run_live.py يستدعي scan_once() نفسها بوضع حقيقي، فلا تنطبق عليه عبارة «محاكاة».
+- لا يحتوي مفاتيح؛ يقرأ مفاتيح البيانات (Helius/CryptoPanic) من keys.txt المستثنى من Git.
 - يستخدم فحوصات الأمان الجديدة: صلاحيات mint/freeze، امتدادات Token-2022،
   انزلاق البيع عبر Jupiter، وأكبر 10 حاملين (إذا ضبطت SOLANA_RPC_URL).
-- بيانات الحيتان والأخبار غير متصلة، لذلك تبقى قراراتها محايدة (لا دخول غالباً).
+- الأخبار من CryptoPanic عند ضبط CRYPTOPANIC_TOKEN، وإلا تبقى محايدة.
+- مراقبة الحيتان في whale_feed.py للعرض فقط وغير موصولة بالقرار، فدرجتها هنا ثابتة 40.
 
 التشغيل:
     python live_feed.py            فحص واحد
@@ -56,7 +58,7 @@ KEYS = load_keys()
 if KEYS.get("HELIUS_API_KEY"):
     # يجب ضبطه قبل استيراد trading_room لأنه يُقرأ عند الاستيراد
     os.environ["SOLANA_RPC_URL"] = ("https://mainnet.helius-rpc.com/?api-key="
-                                    + KEYS["HELIUS_API_KEY"])
+                                    + urllib.parse.quote(KEYS["HELIUS_API_KEY"], safe=""))
 
 import trading_room as tr
 from trading_room import ChiefOrchestrator, Notifier, Opportunity, TradingConfig
@@ -164,10 +166,14 @@ def build_opportunity(symbol: str, mint: str, category: str) -> Optional[Opportu
 
 def scan_once(room: ChiefOrchestrator) -> None:
     print("=" * 56)
-    print("وضع المحاكاة فقط: أسعار حقيقية للقراءة، بدون أي أمر تنفيذ")
+    if room.cfg.paper_mode:
+        print("وضع المحاكاة فقط: أسعار حقيقية للقراءة، بدون أي أمر تنفيذ")
+    else:
+        print("⚠️ تداول حقيقي: قد تُنفَّذ أوامر شراء وبيع بأموال حقيقية")
     print("وقت التشغيل (UTC):", now_iso())
     print("Helius:", "مفعّل" if KEYS.get("HELIUS_API_KEY") else "غير مضبوط",
           "| CryptoPanic:", "مفعّل" if KEYS.get("CRYPTOPANIC_TOKEN") else "غير مضبوط")
+    kind = "مركز المحاكاة" if room.cfg.paper_mode else "المركز الحقيقي"
     for symbol, mint, category in WATCHLIST:
         opp = build_opportunity(symbol, mint, category)
         if opp is None:
@@ -184,11 +190,11 @@ def scan_once(room: ChiefOrchestrator) -> None:
 
         # لا تفتح مركزاً ثانياً للرمز نفسه، ولا تعاود الدخول في دورة إغلاق المركز.
         if closed_trade is not None:
-            print(f"[{symbol}] أُغلق مركز المحاكاة في هذه الدورة؛ تم تخطي إعادة الدخول.")
+            print(f"[{symbol}] أُغلق {kind} في هذه الدورة؛ تم تخطي إعادة الدخول.")
             continue
         if symbol in room.portfolio.positions:
             pos = room.portfolio.positions[symbol]
-            print(f"[{symbol}] مراقبة مركز المحاكاة القائم | الدخول {pos.entry:.8g} | "
+            print(f"[{symbol}] مراقبة {kind} القائم | الدخول {pos.entry:.8g} | "
                   f"آخر سعر {pos.last_price:.8g} | الوقف {pos.stop:.8g}")
             continue
 

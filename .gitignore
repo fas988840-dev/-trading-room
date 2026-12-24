@@ -1,0 +1,30 @@
+__pycache__/
+*.pyc
+
+# أسرار: لا تُرفع أبداً
+keys.txt
+keys*.txt
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id.json
+*keypair*.json
+*wallet*.json
+secrets/
+
+# حالة التشغيل وسجلات التداول الشخصية
+STOP.txt
+live_positions.json
+live_positions.json.tmp
+price_history.csv
+decisions*.csv
+closed_trades*.csv
+whales.txt
+whale_state.json
+whale_state.json.tmp
+whale_events.csv
+
+# بيانات الاختبار التاريخي المحمّلة
+backtest_data/

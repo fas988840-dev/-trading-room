@@ -4,10 +4,11 @@ trading_room.py
 غرفة تداول متعددة الوكلاء (Multi-Agent Trading Room)
 
 - يعمل بمكتبات بايثون القياسية فقط (بدون تثبيت أي حزمة).
-- الوضع الافتراضي محاكاة (paper_mode = True)، ولا يرسل أي أمر حقيقي لأي منصة.
+- الوضع الافتراضي محاكاة (paper_mode = True): لا يُرسَل أي أمر حقيقي عند تشغيل هذا الملف أو live_feed.py.
+- التداول الحقيقي لا يبدأ إلا من run_live.py وبعد كل بوابات التأكيد فيه.
 - لا يحتوي الملف على أي مفاتيح خاصة أو كلمات سر أو عبارات استرداد للمحفظة.
 - مفتاح إيقاف طارئ: إنشاء ملف STOP.txt بجانب هذا الملف يمنع أي دخول جديد، وحذفه يستأنف العمل.
-- بيانات السوق هنا تجريبية. لربط بيانات حقيقية استبدل build_demo_opportunities().
+- التشغيل بلا معاملات يستخدم بيانات تجريبية؛ أما --live MINT فيقرأ بيانات حقيقية ويبقى محاكاة.
 - هذا الملف تعليمي وتجريبي، وليس نصيحة استثمارية.
 """
 
@@ -16,12 +17,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
+
+import jito_sender
 
 
 # ============================================================
@@ -45,6 +49,14 @@ class TradingConfig:
     max_meme_alloc: float = 0.12          # 12% من المتاح كحد أقصى لصفقة الميم
     max_main_alloc: float = 0.20          # 20% من المتاح كحد أقصى للأصول الرئيسية
     min_trade_sol: float = 0.01           # أصغر صفقة مسموحة
+
+    # --- Jito (الحد الأدنى للإكرامية 1000 lamports) ---
+    # في المحاكاة تكلفة محسوبة فقط؛ وفي run_live.py تُدفع فعلياً.
+    jito_tip_lamports: int = 10_000       # إكرامية Jito لكل صفقة (0.00001 SOL)
+
+    # --- التنفيذ الحقيقي (مقفل افتراضياً، انظر live_executor.py) ---
+    live_max_trade_sol: float = 0.02      # سقف حجم الصفقة الحية الواحدة
+    live_slippage_bps: int = 300          # أقصى انزلاق مقبول: 3%
 
     # --- الرافعة المالية ---
     max_leverage_meme: float = 1.0        # ممنوعة تماماً على عملات الميم
@@ -101,6 +113,7 @@ class Opportunity:
     sell_slippage_pct: Optional[float] = None  # انزلاق بيع 500 دولار (Jupiter)
     risky_extensions: List[str] = field(default_factory=list)  # امتدادات Token-2022 الخطرة
     data_source: str = "demo"                  # "demo" أو "live"
+    mint: str = ""                             # عنوان العملة (مطلوب للتنفيذ الحقيقي)
 
 
 @dataclass
@@ -125,6 +138,11 @@ class Position:
     peak: float                       # أعلى سعر وصلت إليه الصفقة
     last_price: float
     breakeven: bool = False           # هل تم تأمين الصفقة؟
+    mint: str = ""                    # للتنفيذ الحقيقي فقط
+    token_amount: int = 0             # كمية العملة المشتراة (وحدات صغرى) للتنفيذ الحقيقي
+    live: bool = False
+    fee_sol: float = 0.0              # إكرامية Jito المدفوعة (تدخل في الربح/الخسارة المعلنة)
+    cost_sol: float = 0.0             # (حي) SOL المدفوع فعلياً عند الشراء شاملاً الرسوم
 
     def market_value(self) -> float:
         """القيمة الحالية للهامش بعد احتساب الربح أو الخسارة."""
@@ -188,8 +206,17 @@ def make_report(agent: str, score: float, reasons: List[str],
 
 
 def security_problems(opp: Opportunity, cfg: TradingConfig) -> List[str]:
-    """فلتر الأمان الصارم لعملات الميم. يُرجع قائمة المشاكل، والقائمة الفارغة تعني آمن."""
+    """فلتر أمان موحد لكل التصنيفات؛ التصنيف لا يعفي من فحوص السلامة."""
     problems = []
+    for label, value in (("السعر", opp.price), ("السيولة", opp.liquidity_usd),
+                         ("حجم 5 دقائق", opp.volume_5m_usd)):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            problems.append(f"بيانات غير صالحة: {label} = {value!r}")
+    if problems:
+        return problems
+    if opp.price <= 0:
+        problems.append("بيانات غير صالحة: السعر صفر")
     if opp.liquidity_usd < cfg.min_liquidity_usd:
         problems.append(f"سيولة ${opp.liquidity_usd:,.0f} أقل من الحد ${cfg.min_liquidity_usd:,.0f}")
     if not opp.mint_revoked:
@@ -211,7 +238,42 @@ def security_problems(opp: Opportunity, cfg: TradingConfig) -> List[str]:
     return problems
 
 
+SECRET_ENV_NAMES = ("SOLANA_SECRET_KEY", "TELEGRAM_BOT_TOKEN", "JUPITER_API_KEY",
+                    "HELIUS_API_KEY", "CRYPTOPANIC_TOKEN")
+_SECRET_PATTERNS = (
+    re.compile(r"((?:api[-_]?key|auth_token|access_token|token)=)[^&'\"\n]+", re.IGNORECASE),
+    re.compile(r"(/bot)[^/\n]+(?=/)"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """يحجب المفاتيح من أي نص قبل طباعته أو إرساله (رسائل أخطاء urllib قد تحمل الرابط أو الترويسة كاملة)."""
+    text = str(text)
+    values = [os.environ.get(name, "").strip() for name in SECRET_ENV_NAMES]
+    # بعض مزودي RPC يضعون المفتاح داخل مسار الرابط لا في الاستعلام
+    try:
+        values.append(urllib.parse.urlsplit(os.environ.get("SOLANA_RPC_URL", "")).path.strip("/"))
+    except ValueError:
+        pass
+    for value in values:
+        if len(value) >= 6:
+            for form in (value, repr(value)[1:-1]):   # الترويسات تُطبع بصيغة repr
+                text = text.replace(form, "***")
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub(r"\1***", text)
+    return text
+
+
+def _url_host(url: str) -> str:
+    """اسم المضيف فقط: المسار والاستعلام قد يحملان مفتاحاً."""
+    try:
+        return urllib.parse.urlsplit(url).hostname or "؟"
+    except ValueError:
+        return "؟"
+
+
 STOP_FILE_NAME = "STOP.txt"
+WSOL_MINT = "So11111111111111111111111111111111111111112"
 
 
 def emergency_stop_active() -> bool:
@@ -266,7 +328,7 @@ def send_telegram(token: str, chat_id: str, text: str) -> bool:
         with urllib.request.urlopen(url, data=data, timeout=10) as resp:
             return resp.getcode() == 200
     except Exception as exc:
-        print(f"[Telegram] تعذّر الإرسال: {exc}")
+        print(f"[Telegram] تعذّر الإرسال: {redact_secrets(exc)}")
         return False
 
 
@@ -282,6 +344,7 @@ class Notifier:
         return bool(self.token and self.chat_id)
 
     def send(self, text: str) -> bool:
+        text = redact_secrets(text)
         print(text)
         if not self.telegram_enabled:
             return False
@@ -310,18 +373,31 @@ class WhaleTracker(Agent):
     name = "Whale & Smart Money"
 
     def analyze(self, opp: Opportunity, ctx: dict) -> AgentReport:
-        buys = sum(e["sol"] for e in opp.whale_events if e["action"] == "buy")
-        sells = sum(e["sol"] for e in opp.whale_events if e["action"] == "sell")
+        # أحداث proxy ليست صفقات حيتان مؤكدة؛ لا تدخل في الحساب أو الدرجة.
+        # تُعرض كمعلومة فقط. الأحداث الفعلية الواردة عبر whale_events هي وحدها المحتسبة.
+        actual_events = [e for e in opp.whale_events if not e.get("proxy")]
+        proxy_events = [e for e in opp.whale_events if e.get("proxy")]
+        buys = sum(e["sol"] for e in actual_events if e.get("action") == "buy")
+        sells = sum(e["sol"] for e in actual_events if e.get("action") == "sell")
         smart_early = sum(
-            1 for e in opp.whale_events
-            if e["action"] == "buy" and e.get("smart") and e.get("early")
+            1 for e in actual_events
+            if e.get("action") == "buy" and e.get("smart") and e.get("early")
         )
         total = buys + sells
         if total == 0:
-            return make_report(self.name, 40, ["لا توجد نشاطات حيتان مسجلة"])
+            reasons = ["لا توجد أحداث شراء/بيع فعلية مؤكدة من whale_feed"]
+            data = {}
+            if proxy_events:
+                change = proxy_events[0].get("change_pct", 0.0)
+                reasons.append(
+                    f"معلومة proxy فقط: تغيّر الحيازة {change:+.2f}%؛ "
+                    "لا تُعامل كشراء أو بيع"
+                )
+                data["proxy_change_pct"] = change
+            return make_report(self.name, 40, reasons, data)
 
-        net = (buys - sells) / total                      # من -1 إلى +1
-        score = 50 + 35 * net + 5 * min(smart_early, 3)   # محافظ ذكية مبكرة ترفع الدرجة
+        net = (buys - sells) / total
+        score = 50 + 35 * net + 5 * min(smart_early, 3)
         reasons = [
             f"شراء {buys:.2f} SOL مقابل بيع {sells:.2f} SOL",
             f"محافظ ذكية دخلت مبكراً: {smart_early}",
@@ -339,10 +415,9 @@ class MemeScanner(Agent):
         ratio = opp.volume_5m_usd / max(opp.liquidity_usd, 1.0)   # نسبة حجم/سيولة
         data = {"vol_liq_ratio": round(ratio, 3)}
 
-        if opp.category == "meme":
-            problems = security_problems(opp, self.cfg)
-            if problems:
-                return make_report(self.name, 0, ["فشل فلتر الأمان:"] + problems, data)
+        problems = security_problems(opp, self.cfg)
+        if problems:
+            return make_report(self.name, 0, ["فشل فلتر الأمان:"] + problems, data)
 
         if ratio <= 0.5:
             score = ratio * 200                          # نسبة 0.5 تعطي 100
@@ -496,8 +571,7 @@ class RiskGuardian(Agent):
             blocks.append(f"بلغ عدد الصفقات المفتوحة الحد ({cfg.max_open_positions})")
         if ctx.get("size_sol", 0.0) < cfg.min_trade_sol:
             blocks.append(f"حجم الصفقة أصغر من الحد الأدنى {cfg.min_trade_sol} SOL")
-        if opp.category == "meme":
-            blocks.extend(security_problems(opp, cfg))
+        blocks.extend(security_problems(opp, cfg))
 
         if blocks:
             return make_report(self.name, 0, ["مرفوضة: " + b for b in blocks],
@@ -524,32 +598,93 @@ class ExecutionEngine:
         self.cfg = cfg
         self.portfolio = portfolio
         self.notifier = notifier
+        self.swapper = None   # منفّذ حقيقي اختياري (LiveSwapper)
 
     def open_position(self, opp: Opportunity, size_sol: float, leverage: float) -> Position:
         """يفتح صفقة. في هذا الملف تكون محاكاة فقط."""
         if not self.cfg.paper_mode:
-            raise RuntimeError("التنفيذ الحقيقي غير مفعّل في هذا الملف، ولا يُسمح بالتداول الحي هنا.")
+            return self._open_live(opp, size_sol, leverage)
 
         if emergency_stop_active():
             raise RuntimeError("إيقاف طارئ: وُجد ملف STOP.txt، لا دخول جديد.")
         available = self.portfolio.available_sol()
-        if size_sol <= 0 or size_sol > available + 1e-9:
+        tip_lamports = jito_sender.clamp_tip(self.cfg.jito_tip_lamports)
+        tip_sol = tip_lamports / jito_sender.LAMPORTS_PER_SOL
+        if size_sol <= 0 or size_sol + tip_sol > available + 1e-9:
             raise RuntimeError(
-                f"حجم الصفقة {size_sol:.6f} SOL يتجاوز المتاح {available:.6f} SOL "
+                f"حجم الصفقة {size_sol:.6f} SOL + إكرامية Jito {tip_sol:.6f} SOL "
+                f"يتجاوز المتاح {available:.6f} SOL "
                 f"(احتياطي الرسوم {self.cfg.gas_reserve_sol:.2f} SOL محمي)."
             )
 
         stop = opp.price * (1 - self.cfg.initial_stop_pct)
         pos = Position(symbol=opp.symbol, entry=opp.price, margin_sol=size_sol,
-                       leverage=leverage, stop=stop, peak=opp.price, last_price=opp.price)
-        self.portfolio.cash_sol -= size_sol
+                       leverage=leverage, stop=stop, peak=opp.price, last_price=opp.price,
+                       fee_sol=tip_sol)
+        self.portfolio.cash_sol -= size_sol + tip_sol   # الإكرامية تكلفة ضائعة في المحاكاة
         self.portfolio.positions[opp.symbol] = pos
         self.portfolio.traded_symbols.add(opp.symbol)
         self.notifier.send(
             f"[فتح صفقة - محاكاة] {opp.symbol} | دخول {opp.price:.8f} | "
-            f"حجم {size_sol:.6f} SOL | رافعة {leverage:.1f}x | وقف أولي {stop:.8f}"
+            f"حجم {size_sol:.6f} SOL | رافعة {leverage:.1f}x | وقف أولي {stop:.8f} | "
+            f"إكرامية Jito {tip_lamports} lamports (محاكاة، لا إرسال)"
         )
         return pos
+
+    def _open_live(self, opp: Opportunity, size_sol: float, leverage: float) -> Position:
+        """شراء حقيقي عبر Jupiter + Jito. يرفض ما لم تتحقق كل بوابات الأمان."""
+        if self.swapper is None:
+            raise RuntimeError("التنفيذ الحقيقي غير مهيّأ (لا swapper). استخدم enable_live().")
+        if leverage > 1.0:
+            raise RuntimeError("الرافعة غير مدعومة في التنفيذ الحقيقي (spot فقط).")
+        if not opp.mint:
+            raise RuntimeError("لا يوجد عنوان mint للعملة.")
+        tip_sol = jito_sender.clamp_tip(self.cfg.jito_tip_lamports) / jito_sender.LAMPORTS_PER_SOL
+        size_sol = min(size_sol, self.cfg.live_max_trade_sol)   # السقف الحي: نقلّص ولا نرفض
+        available = self.portfolio.available_sol()
+        if size_sol < self.cfg.min_trade_sol or size_sol + tip_sol > available + 1e-9:
+            raise RuntimeError("الحجم + الإكرامية خارج المتاح أو أقل من الحد الأدنى (احتياطي الرسوم محمي).")
+        fill = self.swapper.buy(opp.mint, size_sol, emergency_stop_active())
+        stop = opp.price * (1 - self.cfg.initial_stop_pct)
+        spent = fill.sol_delta / jito_sender.LAMPORTS_PER_SOL if fill.sol_delta > 0 else size_sol + tip_sol
+        pos = Position(symbol=opp.symbol, entry=opp.price, margin_sol=size_sol, leverage=1.0,
+                       stop=stop, peak=opp.price, last_price=opp.price,
+                       mint=opp.mint, token_amount=fill.out_amount, live=True,
+                       fee_sol=max(0.0, spent - size_sol), cost_sol=spent)
+        self.portfolio.cash_sol -= spent
+        self.portfolio.positions[opp.symbol] = pos
+        self.portfolio.traded_symbols.add(opp.symbol)
+        self.save_live_state()
+        self.notifier.send(
+            f"[فتح صفقة - حقيقي] {opp.symbol} | حجم {size_sol:.6f} SOL | "
+            f"وقف أولي {stop:.8f} | tx {fill.signature}")
+        return pos
+
+    LIVE_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_positions.json")
+
+    def save_live_state(self) -> None:
+        """يحفظ المراكز الحية على القرص؛ بدونه يضيع الوقف عند إعادة تشغيل البرنامج."""
+        data = {sym: vars(p) for sym, p in self.portfolio.positions.items() if p.live}
+        tmp = self.LIVE_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, self.LIVE_STATE_FILE)
+
+    def restore_live_state(self) -> int:
+        """يستعيد المراكز الحية المحفوظة. يُرجع عددها."""
+        try:
+            with open(self.LIVE_STATE_FILE, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (FileNotFoundError, ValueError):
+            return 0
+        for sym, raw in data.items():
+            self.portfolio.positions[sym] = Position(**raw)
+            self.portfolio.traded_symbols.add(sym)
+        return len(data)
+
+    def enable_live(self, swapper) -> None:
+        """يربط منفّذ Jupiter/Jito. بدونه يبقى الحي مرفوضاً."""
+        self.swapper = swapper
 
     def on_price(self, symbol: str, price: float) -> Optional[ClosedTrade]:
         """يُستدعى مع كل تحديث للسعر. يُرجع الصفقة المغلقة إن أُغلقت."""
@@ -592,18 +727,35 @@ class ExecutionEngine:
 
     def close_position(self, symbol: str, price: float, reason: str) -> ClosedTrade:
         """يغلق الصفقة ويحسب الربح أو الخسارة."""
+        pos = self.portfolio.positions.get(symbol)
+        live_proceeds = None
+        if pos is not None and pos.live:
+            # بيع حقيقي أولاً؛ إن فشل تبقى الصفقة مفتوحة ويُرفع الخطأ (لا نفترض الإغلاق)
+            fill = self.swapper.sell(pos.mint, pos.token_amount)
+            if fill.sol_delta > 0:
+                live_proceeds = fill.sol_delta / jito_sender.LAMPORTS_PER_SOL   # الصافي الفعلي من الشبكة
         pos = self.portfolio.positions.pop(symbol)
-        price_ret = (price - pos.entry) / pos.entry
-        margin_ret = max(-1.0, price_ret * pos.leverage)     # لا تُخسر أكثر من الهامش
-        pnl_sol = pos.margin_sol * margin_ret
-        self.portfolio.cash_sol += pos.margin_sol + pnl_sol  # يعود الهامش مع الربح أو الخسارة
+        if live_proceeds is not None:
+            # حي: الربح/الخسارة من SOL الفعلي (المستلم - المدفوع) لا من سعر التغذية
+            self.portfolio.cash_sol += live_proceeds
+            pnl_sol = live_proceeds - (pos.cost_sol or pos.margin_sol + pos.fee_sol)
+            net_pct = pnl_sol / pos.cost_sol if pos.cost_sol else 0.0
+        else:
+            price_ret = (price - pos.entry) / pos.entry
+            margin_ret = max(-1.0, price_ret * pos.leverage)     # لا تُخسر أكثر من الهامش
+            gross_sol = pos.margin_sol * margin_ret
+            self.portfolio.cash_sol += pos.margin_sol + gross_sol  # الإكرامية خُصمت من الرصيد عند الفتح
+            pnl_sol = gross_sol - pos.fee_sol                      # الصافي المعلن بعد الإكرامية
+            net_pct = pnl_sol / pos.margin_sol if pos.margin_sol else 0.0
 
         trade = ClosedTrade(
             symbol=symbol, entry=pos.entry, exit_price=price,
-            pnl_pct=round(margin_ret * 100, 2), pnl_sol=round(pnl_sol, 6),
+            pnl_pct=round(net_pct * 100, 2), pnl_sol=round(pnl_sol, 6),
             leverage=pos.leverage, reason=reason,
         )
         self.portfolio.closed.append(trade)
+        if self.swapper is not None:
+            self.save_live_state()
         self.notifier.send(
             f"[إغلاق] {symbol} | {trade.pnl_pct:+.2f}% | {trade.pnl_sol:+.6f} SOL | {reason}"
         )
@@ -644,6 +796,13 @@ class ChiefOrchestrator:
             return Decision(symbol=opp.symbol, action="IGNORE", weighted_score=0.0,
                             reason=reason, size_sol=0.0, leverage=1.0)
 
+        if not self.cfg.paper_mode and opp.mint == WSOL_MINT:
+            # الشراء الحقيقي يُدفع بـ SOL. نتجاهل بهدوء: رفع خطأ هنا يقطع الدورة فلا يُفحص وقف بقية المراكز.
+            reason = "لا يمكن شراء SOL بـ SOL في التداول الحقيقي"
+            self.notifier.send(f"[قرار الغرفة] {opp.symbol}: تجاهل - {reason}")
+            return Decision(symbol=opp.symbol, action="IGNORE", weighted_score=0.0,
+                            reason=reason, size_sol=0.0, leverage=1.0)
+
         ctx = {"portfolio": self.portfolio, "leverage": 1.0, "size_sol": 0.0}
 
         scored = []
@@ -663,7 +822,9 @@ class ChiefOrchestrator:
 
         decision = Decision(
             symbol=opp.symbol, action=action, weighted_score=round(weighted, 1),
-            reason=reason, size_sol=ctx["size_sol"], leverage=ctx["leverage"],
+            reason=reason,
+            size_sol=ctx["size_sol"] if action == "ENTER" else 0.0,
+            leverage=ctx["leverage"] if action == "ENTER" else 1.0,
             reports=[rep for _, rep in scored],
         )
         self._print_debate(opp, scored, decision)
@@ -812,39 +973,41 @@ def simulate_price_moves(room: ChiefOrchestrator, opp: Opportunity, returns: Lis
 
 
 # ============================================================
-# 10-ب) بيانات حقيقية (قراءة فقط، بدون أي مفاتيح)
+# 10-ب) بيانات حقيقية (قراءة فقط، لا مفتاح محفظة)
 # ============================================================
 # المصادر (من محادثاتنا السابقة): DexScreener للسعر والسيولة والحجم،
 # Solana RPC لصلاحيات Mint/Freeze وامتدادات Token-2022 وتركّز الحاملين،
 # Jupiter لمحاكاة بيع 500 دولار (الانزلاق الحقيقي).
-# الحيتان والأخبار تحتاج Helius/GMGN ومفتاحاً، فتبقى فارغة هنا.
+# الحيتان تبقى فارغة هنا (whale_feed.py للعرض فقط وغير موصول بالقرار)؛ والأخبار يضيفها live_feed.py إن وُجد مفتاح CryptoPanic.
 # هذا القسم لا ينفّذ أي أمر شراء أو بيع. تحقق من توثيق كل منصة لأن الـ endpoints تتغير.
 
 DEXSCREENER_URL = "https://api.dexscreener.com/latest/dex/tokens/"
-JUPITER_QUOTE_URL = "https://lite-api.jup.ag/swap/v1/quote"
+JUPITER_QUOTE_URL = "https://api.jup.ag/swap/v1/quote"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
 DANGEROUS_EXTENSIONS = {"permanentDelegate", "transferFeeConfig", "transferHook"}
 
 
-def _http_json(url: str, payload: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
+def _http_json(url: str, payload: Optional[dict] = None, timeout: int = 10,
+               headers: Optional[dict] = None) -> Optional[dict]:
     """طلب JSON بسيط. يُرجع None عند أي فشل."""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     for attempt in range(4):  # إعادة المحاولة عند 429 بانتظار متزايد: 2، 4، 8 ثوانٍ
         try:
             req = urllib.request.Request(
                 url, data=data,
-                headers={"Content-Type": "application/json", "User-Agent": "trading-room/1.0"})
+                headers={"Content-Type": "application/json", "User-Agent": "trading-room/1.0",
+                         **(headers or {})})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             if exc.code == 429 and attempt < 3:
                 time.sleep(2 ** (attempt + 1))
                 continue
-            print(f"[بيانات] فشل الطلب {url.split('?')[0]}: {exc}")
+            print(f"[بيانات] فشل الطلب {_url_host(url)}: {redact_secrets(exc)}")
             return None
         except Exception as exc:  # noqa: BLE001
-            print(f"[بيانات] فشل الطلب {url.split('?')[0]}: {exc}")
+            print(f"[بيانات] فشل الطلب {_url_host(url)}: {redact_secrets(exc)}")
             return None
     return None
 
@@ -893,7 +1056,8 @@ def fetch_sell_slippage_pct(mint: str, price: float, decimals: int, usd: float =
     amount = int(usd / price * (10 ** decimals))
     q = urllib.parse.urlencode({"inputMint": mint, "outputMint": USDC_MINT,
                                 "amount": amount, "slippageBps": 50})
-    res = _http_json(f"{JUPITER_QUOTE_URL}?{q}")
+    key = os.environ.get("JUPITER_API_KEY")   # اختياري: يرفع حد الطلبات
+    res = _http_json(f"{JUPITER_QUOTE_URL}?{q}", headers={"x-api-key": key} if key else None)
     try:
         out_usd = int(res["outAmount"]) / 1e6
         return max(0.0, (1 - out_usd / usd) * 100.0)
@@ -968,6 +1132,7 @@ def fetch_real_opportunity(mint: str, requested_leverage: float = 1.0) -> Option
         sell_slippage_pct=fetch_sell_slippage_pct(mint, price, mi["decimals"]),
         risky_extensions=mi["risky_extensions"],
         data_source="live",
+        mint=mint,
     )
 
 
