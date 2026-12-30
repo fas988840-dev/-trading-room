@@ -188,7 +188,7 @@ def pick_monitor_price(pairs: List[dict], mint: str) -> Optional[float]:
     None إن لم يوجد مجمّع حديث: لا نفحص الوقف بسعر قديم.
     """
     best = None
-    for pair in pairs:
+    for pair in tr.consistent_price_pairs(pairs, mint):
         if pair.get("chainId") != "solana" or (pair.get("baseToken") or {}).get("address") != mint:
             continue
         price = _num(pair.get("priceUsd"))

@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import statistics
 import time
 import urllib.error
 import urllib.parse
@@ -1113,10 +1114,58 @@ def approx_price_history(price: float, change: dict) -> List[float]:
     return hist
 
 
+def consistent_price_pairs(pairs: List[dict], mint: str) -> List[dict]:
+    """يستبعد مجمّعات عملة أخرى والأسعار التي تخالف بقية مجمّعات العملة نفسها بشدة."""
+    relevant = []
+    for pair in pairs:
+        base = (pair.get("baseToken") or {}).get("address")
+        if base and base != mint:
+            continue
+        relevant.append(pair)
+
+    def positive(value):
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            return None
+        return result if math.isfinite(result) and result > 0 else None
+
+    prices = []
+    liquid_prices = []
+    for pair in relevant:
+        if pair.get("chainId") != "solana":
+            continue
+        if (pair.get("baseToken") or {}).get("address") != mint:
+            continue
+        price = positive(pair.get("priceUsd"))
+        if price is None:
+            continue
+        prices.append(price)
+        liquidity = positive((pair.get("liquidity") or {}).get("usd")) or 0.0
+        if liquidity >= 50_000:
+            liquid_prices.append(price)
+
+    reference = liquid_prices if len(liquid_prices) >= 3 else prices
+    if len(reference) < 3:
+        return relevant
+    median = statistics.median(reference)
+    result = []
+    for pair in relevant:
+        price = positive(pair.get("priceUsd"))
+        if price is not None and (price > median * 2 or price < median / 2):
+            continue
+        result.append(pair)
+    return result
+
+
 def fetch_real_opportunity(mint: str, requested_leverage: float = 1.0) -> Optional[Opportunity]:
     """يبني Opportunity من بيانات حية لعملة Solana عبر عنوان الـ mint (أعمق سيولة)."""
     res = _http_json(DEXSCREENER_URL + mint)
     pairs = [p for p in (res or {}).get("pairs") or [] if p.get("chainId") == "solana"]
+    original_count = len(pairs)
+    pairs = consistent_price_pairs(pairs, mint)
+    if len(pairs) != original_count:
+        print(f"[بيانات] استُبعدت مجمّعات لعملة أخرى أو بأسعار شاذة لـ {mint[:8]}...")
     LAST_DEX_PAIRS[mint] = pairs   # نفس الاستجابة، ليعرف live_feed هل أعمق مجمّع خامل
     if not pairs:
         print(f"[بيانات] لا توجد أزواج Solana للعنوان {mint[:8]}...")
