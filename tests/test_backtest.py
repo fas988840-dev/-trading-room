@@ -29,6 +29,7 @@ def walk(seed, n=4000, vol=0.01):
 class RuleTests(unittest.TestCase):
     def setUp(self):
         self.cfg = tr.TradingConfig()
+        self.cfg.trend_rule = False   # هذا الاختبار يطابق خروج الوقف المتحرك القديم
 
     def test_exits_match_the_execution_engine(self):
         """المرجع هو ExecutionEngine نفسه، حتى لا ينفصل الاختبار عن قواعد الغرفة."""
@@ -82,6 +83,7 @@ class RuleTests(unittest.TestCase):
 class AccountingTests(unittest.TestCase):
     def setUp(self):
         self.cfg = tr.TradingConfig()
+        self.cfg.trend_rule = False   # هذا الاختبار يطابق خروج الوقف المتحرك القديم
 
     def test_net_return_after_costs_and_no_overlap(self):
         c = walk(4)
