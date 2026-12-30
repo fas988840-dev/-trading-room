@@ -276,12 +276,13 @@ def check_token(symbol: str, mint: str, state: dict, known: Dict[str, str], noti
 # 4) متابعة المحافظ المكتشفة (عرض فقط)
 # ============================================================
 
-def logged_signatures() -> set:
-    """توقيعات الأحداث المسجلة، حتى لا يُسجَّل الحدث نفسه مرتين (اكتشاف العملة ثم متابعة المحفظة)."""
+def logged_events() -> set:
+    """(المحفظة، التوقيع) للأحداث المسجلة، حتى لا يُسجَّل الحدث نفسه مرتين (اكتشاف العملة ثم متابعة المحفظة).
+    التوقيع وحده لا يكفي: معاملة واحدة قد تحوي صفقتين لمحفظتين."""
     import csv
     try:
         with open(EVENT_LOG, newline="", encoding="utf-8") as fh:
-            return {row.get("signature") for row in csv.DictReader(fh) if row.get("signature")}
+            return {(row.get("wallet"), row.get("signature")) for row in csv.DictReader(fh) if row.get("signature")}
     except OSError:
         return set()
 
@@ -330,17 +331,18 @@ def seed_followed(state: dict) -> None:
     for wallet, row in first.items():
         if wallet in state["followed"] or wallet in state["unfollowed"]:
             continue
+        fresh = wallet not in state["wallets"]
         follow_wallet(state, wallet, row.get("signature") or "", row.get("time") or "")
         if wallet in state["followed"]:
             state["followed"][wallet]["cursor"] = latest[wallet].get("signature") or ""
-            if latest[wallet].get("signature") and wallet not in state["wallets"]:
+            if latest[wallet].get("signature") and fresh:      # نبدأ من آخر صفقة مسجلة لا من أول واحدة
                 state["wallets"][wallet] = latest[wallet]["signature"]
 
 
 def report_event(event: dict, wallet: str, label: str, signature: str,
                  block_time: Optional[int], watched: Dict[str, str], output,
                  state: Optional[dict] = None) -> None:
-    if signature and signature in logged_signatures():
+    if signature and (wallet, signature) in logged_events():
         return                          # مسجّل من قبل عبر المسار الآخر
     when = (datetime.fromtimestamp(block_time, timezone.utc).isoformat(timespec="seconds")
             if block_time else "")

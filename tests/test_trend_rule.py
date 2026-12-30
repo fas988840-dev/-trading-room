@@ -57,6 +57,28 @@ class TrendStateTests(unittest.TestCase):
             live_feed._TREND_CACHE.clear()
             self.assertIsNone(live_feed.trend_state("SOL", now=self.now))
 
+    def test_window_setting_is_used(self):
+        live_feed._TREND_CACHE.clear()
+        hour = int(self.now) // 3600
+        rows = [[0, 0, 0, 0, str(p), 0, (hour - 10 + i) * 3600000 + 1] for i, p in enumerate([1] * 8 + [9, 5])]
+        with patch.object(tr, "_http_json", return_value=rows):
+            self.assertEqual(live_feed.trend_state("SOL", now=self.now, window=2), "below")
+            self.assertEqual(live_feed.trend_state("SOL", now=self.now, window=10), "above")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertIsNone(live_feed.trend_state("SOL", now=self.now, window=1000))
+        live_feed._TREND_CACHE.clear()
+
+    def test_live_scan_supplies_the_trend(self):
+        seen = []
+        sol = live_feed.WATCHLIST[0][1]
+        opp = tr.Opportunity("X", "main", 1.0, 1e6, 1e3, True, True, [], [], [1.0] * 10)
+        with patch.object(tr, "fetch_real_opportunity", return_value=opp), \
+             patch.object(live_feed, "trend_state", side_effect=lambda s, **k: "above" if s == "SOL" else None), \
+             patch.object(tr.ChiefOrchestrator, "evaluate", side_effect=lambda o, trend_ok=None: seen.append(trend_ok)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            tr.run_live_scan([sol, "OTHER_MINT"])
+        self.assertEqual(seen, [True, None])
+
     def test_unknown_symbol_is_unavailable(self):
         self.assertIsNone(live_feed.trend_state("MEME", now=self.now))
 

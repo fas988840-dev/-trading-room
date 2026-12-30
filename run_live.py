@@ -18,6 +18,7 @@ from typing import List
 
 import live_feed  # أولاً: يقرأ keys.txt ويضبط SOLANA_RPC_URL قبل أن يقرأه live_executor عند الاستيراد
 import live_executor
+import live_guard
 import trading_room as tr
 
 
@@ -57,6 +58,16 @@ def main(argv: List[str]) -> int:
     if "--i-understand" not in argv:
         print("مرفوض: أضف --i-understand لتأكيد أنك تتداول بأموال حقيقية.")
         return 2
+    try:
+        lock = live_guard.acquire_run_lock()      # نسختان على المحفظة نفسها قد تشتريان أو تبيعان مرتين
+    except (live_guard.AlreadyRunning, OSError) as exc:
+        print(f"مرفوض: {exc}")
+        return 2
+    with lock:
+        return _run(argv)
+
+
+def _run(argv: List[str]) -> int:
     cfg = tr.TradingConfig()
     cfg.paper_mode = False
 
@@ -78,6 +89,9 @@ def main(argv: List[str]) -> int:
             live_executor.PendingBuysCorrupt) as exc:
         print(f"الحي محظور: {exc}")
         return 2
+    except ValueError:           # لا نطبع تفاصيل الخطأ: قد تحوي جزءاً من المفتاح
+        print("الحي محظور: المفتاح السري غير صالح (المطلوب base58 بطول 64 بايت).")
+        return 2
     if tr.emergency_stop_active():
         print("STOP.txt موجود: لن يُفتح أي دخول جديد، وتستمر مراقبة وقف المراكز المفتوحة إن وُجدت.")
 
@@ -87,7 +101,7 @@ def main(argv: List[str]) -> int:
     except Exception as exc:  # noqa: BLE001 - لا traceback قد يكشف رابط RPC
         print(f"تعذرت قراءة رصيد المحفظة: {type(exc).__name__}: {tr.redact_secrets(str(exc))}")
         return 2
-    live_feed.CLOSED_LOG = os.path.join(live_feed.HERE, "closed_trades_live.csv")  # سجل حي منفصل عن المحاكاة
+    live_feed.use_live_logs()          # سجلات حية منفصلة عن المحاكاة
 
     notifier = tr.Notifier()
     room = tr.ChiefOrchestrator(cfg, notifier)
@@ -96,8 +110,7 @@ def main(argv: List[str]) -> int:
         restored = room.executor.restore_live_state()
     except tr.LiveStateCorrupt as exc:
         try:
-            with open(live_executor.STOP_FILE, "a", encoding="utf-8"):
-                pass
+            live_guard.safety_stop(live_executor.STOP_FILE, "ملف المراكز الحية تالف: راجع المحفظة وlive_positions.json.")
         except OSError:
             pass
         print(f"تعذرت استعادة المراكز الحية: {exc} أُنشئ STOP.txt لمنع الدخول الجديد. "
@@ -109,8 +122,7 @@ def main(argv: List[str]) -> int:
         adopted = room.executor.adopt_pending_buys(swapper)
     except Exception as exc:  # noqa: BLE001 - لا نتابع دخولاً جديداً إن تعذر حسم شراء سابق
         try:
-            with open(live_executor.STOP_FILE, "a", encoding="utf-8"):
-                pass
+            live_guard.safety_stop(live_executor.STOP_FILE, "تعذر حسم شراء معلّق عند البدء: راجع المحفظة.")
         except OSError:
             pass
         print(f"تعذر حسم شراء معلّق: {type(exc).__name__}: {tr.redact_secrets(str(exc))} "

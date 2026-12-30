@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import jito_sender
+import live_guard
 import solana_signer
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
@@ -172,8 +173,8 @@ class LiveSwapper:
         return None
 
     def _halt_if_needed(self, why: str) -> None:
-        if not os.path.exists(STOP_FILE):
-            self._halt(why)
+        if live_guard.read_stop(STOP_FILE) in (None, "", live_guard.USER_STOP_MARK):
+            self._halt(why)                 # إيقاف المستخدم يُزال بزر؛ سبب الحماية يجب أن يحل محله
 
     def check_pending_buy_wallets(self) -> None:
         """لا تُحسم عمليات شراء معلّقة إلا بالمحفظة التي أرسلتها."""
@@ -300,8 +301,7 @@ class LiveSwapper:
     def _halt(self, why: str) -> None:
         """إيقاف احترازي: يمنع الدخول الجديد حتى تراجع المحفظة يدوياً."""
         try:
-            with open(STOP_FILE, "w", encoding="utf-8") as fh:
-                fh.write(why)
+            live_guard.safety_stop(STOP_FILE, why)
         except OSError:
             pass
 
@@ -339,8 +339,7 @@ class LiveSwapper:
         if earlier is not None:
             return earlier
         if self._pending_buys:
-            if not os.path.exists(STOP_FILE):
-                self._halt("يوجد شراء سابق غير محسوم؛ الدخول الجديد متوقف.")
+            self._halt_if_needed("يوجد شراء سابق غير محسوم؛ الدخول الجديد متوقف.")
             raise LiveTradingBlocked("يوجد شراء سابق غير محسوم؛ لن يُرسل أي شراء جديد حتى تُستعاد حالته.")
         meta = dict(self._buy_meta or {})
         pending = {

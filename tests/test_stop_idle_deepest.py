@@ -86,6 +86,23 @@ class IdleDeepestStopTests(unittest.TestCase):
         self.assertAlmostEqual(self.room.portfolio.closed[0].exit_price, 0.90)
         self.assertEqual(self.monitor_calls, 0)
 
+    def test_incomplete_counts_are_not_proof_of_idleness(self):
+        for hour, expected in (({"buys": 0, "sells": 0}, True), ({"buys": 0}, None), ({}, None),
+                               ({"buys": "x", "sells": 0}, None), ({"buys": 3}, False), ({"buys": 0, "sells": 2}, False)):
+            pair = pool("1", 1e6, 0)
+            pair["txns"] = {"h1": hour}
+            tr.LAST_DEX_PAIRS[JUP] = [pair]
+            self.assertIs(live_feed.deepest_pool_idle(JUP), expected, hour)
+
+    def test_no_trend_exit_at_a_stale_price(self):
+        self.open_jup()
+        idle = [pool("0.95", 1e6, 0, m5=5)]
+        with patch.object(live_feed, "trend_state", return_value="below"):
+            self.scan(0.95, idle, idle)
+            self.assertIn("JUP", self.room.portfolio.positions)
+            self.scan(0.95, idle, idle + [pool("0.97", 4e5, 9)])
+        self.assertEqual([t.exit_price for t in self.room.portfolio.closed], [0.97])
+
     def test_unknown_activity_keeps_previous_behavior(self):
         self.open_jup()
         self.scan(0.95, [pool("0.95", 1_365_000, 0, m5=5, h1=False)], [])

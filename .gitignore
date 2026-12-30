@@ -30,6 +30,8 @@ whale_state.json
 whale_state.json.tmp
 whale_events.csv
 agent_scores.csv
+agent_scores_live.csv
+price_history_live.csv
 dashboard.html
 dashboard_prices.csv
 dashboard.html.tmp
@@ -42,5 +44,7 @@ live_start_intent.txt
 
 # حالة أزرار التشغيل والإلغاء في اللوحة
 live_runner.pid
+live_runner.lock
+STOP.txt.clearing
 live_runner.log
 live_control_notice.txt
