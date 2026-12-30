@@ -337,7 +337,8 @@ class LiveSolSkipTests(unittest.TestCase):
         opp = make_opportunity()
         opp.mint = mint
         with patch.object(tr, "emergency_stop_active", return_value=False):
-            return room.evaluate(opp).action, room.executor.open_position.called
+            # قاعدة الاتجاه تحتاج إشارة اتجاه صاعد حتى يُختبر منع شراء SOL بـ SOL وحده.
+            return room.evaluate(opp, trend_ok=True).action, room.executor.open_position.called
 
     def test_live_sol_is_skipped_without_raising(self):
         self.assertEqual(self._decide(False, tr.WSOL_MINT), ("IGNORE", False))

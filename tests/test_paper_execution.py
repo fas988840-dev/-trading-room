@@ -46,6 +46,7 @@ class PaperExecutionTests(unittest.TestCase):
 
     @patch.object(tr, "emergency_stop_active", return_value=False)
     def test_breakeven_trailing_stop_never_moves_down(self, _stop):
+        self.cfg.trend_rule = False   # الوقف المتحرك يبقى عند إيقاف قاعدة الاتجاه
         opp = make_opportunity()
         pos = self.engine.open_position(opp, 0.01, 1.0)
 

@@ -78,6 +78,12 @@ class TradingConfig:
     breakeven_trigger_pct: float = 0.15   # عند ربح 15% ينتقل الوقف إلى نقطة الدخول
     trail_pct: float = 0.10               # الوقف المتحرك: 10% أسفل أعلى قمة
 
+    # --- قاعدة الاتجاه (اختيرت على الفترة الأقدم وتحققت على الفترة الأحدث) ---
+    # الدخول فقط إذا كان آخر إغلاق ساعة مكتملاً فوق متوسط 720 ساعة، والخروج إذا نزل تحته.
+    # مع هذه القاعدة يبقى الوقف الأولي 8%، ولا يُستخدم التأمين ولا الوقف المتحرك (كما في الاختبار).
+    trend_rule: bool = True
+    trend_window_hours: int = 720
+
     # --- قرار الغرفة ---
     entry_threshold: float = 65.0         # الحد الأدنى للدرجة المرجحة للدخول
     weights: Dict[str, float] = field(default_factory=lambda: {
@@ -566,7 +572,9 @@ class RiskGuardian(Agent):
 
         if portfolio.daily_pnl_pct() <= -cfg.daily_loss_limit_pct:
             blocks.append(f"بلغت الخسارة اليومية حد {cfg.daily_loss_limit_pct * 100:.0f}% والتداول موقوف")
-        if opp.symbol in portfolio.positions or opp.symbol in portfolio.traded_symbols:
+        repeat = opp.symbol in portfolio.traded_symbols and not cfg.trend_rule
+        if opp.symbol in portfolio.positions or repeat:
+            # قاعدة الاتجاه تعيد الدخول عندما يعود السعر فوق المتوسط، كما في اختبارها التاريخي.
             blocks.append("صفقة مكررة لنفس العملة")
         if len(portfolio.positions) >= cfg.max_open_positions:
             blocks.append(f"بلغ عدد الصفقات المفتوحة الحد ({cfg.max_open_positions})")
@@ -771,7 +779,8 @@ class ExecutionEngine:
         gain = (price - pos.entry) / pos.entry
 
         # 1) التأمين: عند ربح 15% لا يقل الوقف عن نقطة الدخول
-        if not pos.breakeven and gain >= cfg.breakeven_trigger_pct:
+        # قاعدة الاتجاه المختبرة تستخدم الوقف الأولي فقط، بلا تأمين ولا وقف متحرك.
+        if not cfg.trend_rule and not pos.breakeven and gain >= cfg.breakeven_trigger_pct:
             pos.breakeven = True
             self.notifier.send(
                 f"[تأمين] {symbol} وصل +{gain * 100:.1f}% - الوقف لا يقل عن نقطة الدخول"
@@ -859,8 +868,13 @@ class ChiefOrchestrator:
             ("risk", RiskGuardian(cfg)),
         ]
 
-    def evaluate(self, opp: Opportunity) -> Decision:
-        """يشغّل كل الوكلاء ثم يتخذ القرار: دخول أو تجاهل."""
+    def evaluate(self, opp: Opportunity, trend_ok: Optional[bool] = None) -> Decision:
+        """يشغّل كل الوكلاء ثم يتخذ القرار: دخول أو تجاهل.
+
+        trend_ok: مع قاعدة الاتجاه، True يعني أن آخر إغلاق ساعة فوق متوسط 720 ساعة.
+        عندها يُسمح بالدخول حتى لو كانت الدرجة المرجحة دون الحد، لكن أي فيتو يمنع الدخول.
+        None أو False يمنع الدخول الجديد.
+        """
         if emergency_stop_active():
             reason = "إيقاف طارئ: ملف STOP.txt موجود"
             self.notifier.send(f"[إيقاف طارئ] {opp.symbol}: تجاهل - {reason}")
@@ -886,6 +900,13 @@ class ChiefOrchestrator:
 
         if vetoes:
             action, reason = "IGNORE", "فيتو - " + vetoes[0].reasons[0]
+        elif self.cfg.trend_rule:
+            if trend_ok is True:
+                action, reason = "ENTER", "اتجاه صاعد: آخر إغلاق ساعة فوق متوسط 720 ساعة وبدون فيتو"
+            elif trend_ok is False:
+                action, reason = "IGNORE", "الاتجاه غير صاعد: آخر إغلاق ساعة ليس فوق متوسط 720 ساعة"
+            else:
+                action, reason = "IGNORE", "بيانات الاتجاه غير متاحة: لا دخول جديد"
         elif weighted >= self.cfg.entry_threshold:
             action, reason = "ENTER", "الدرجة المرجحة تجاوزت الحد وبدون فيتو"
         else:

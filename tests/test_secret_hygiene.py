@@ -15,7 +15,8 @@ import trading_room as tr
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 READ_ONLY_RPC = {"getAccountInfo", "getTokenLargestAccounts", "getTokenSupply"}
-READ_ONLY_HOSTS = {"api.dexscreener.com", "api.jup.ag", "rpc.test", "cryptopanic.com"}
+READ_ONLY_HOSTS = {"api.dexscreener.com", "api.jup.ag", "rpc.test", "cryptopanic.com",
+                   "data-api.binance.vision"}   # شموع الساعة لقاعدة الاتجاه، قراءة فقط
 
 
 def printed(func, *args, **kwargs):
@@ -131,6 +132,9 @@ class ReadOnlyFeedTests(unittest.TestCase):
         for url, body in requests:
             if "api.jup.ag" in url:
                 self.assertIn("/quote?", url)
+                self.assertIsNone(body)
+            if "data-api.binance.vision" in url:
+                self.assertIn("/api/v3/klines?", url)
                 self.assertIsNone(body)
 
     def test_feed_does_not_load_signing_modules(self):

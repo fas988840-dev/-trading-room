@@ -232,12 +232,81 @@ def monitor_open_position(room: ChiefOrchestrator, symbol: str, mint: str):
     closed = room.executor.on_price(symbol, price)
     if closed is not None:
         log_closed_trade(closed)
+    elif symbol in room.portfolio.positions:
+        trend_closed = apply_trend_exit(room, symbol)
+        if trend_closed is not None:
+            return trend_closed
     pos = room.portfolio.positions.get(symbol)
     if pos is not None:
         print(f"[{symbol}] مراقبة المركز القائم بسعر مجمّع نشط {price:.8g} | "
               f"الدخول {pos.entry:.8g} | الوقف {pos.stop:.8g}")
     return closed
 
+
+
+# ============================================================
+# قاعدة الاتجاه: آخر إغلاق ساعة مكتمل مقابل متوسط 720 ساعة
+# ============================================================
+
+TREND_PAIRS = {"SOL": "SOLUSDT", "JUP": "JUPUSDT"}
+TREND_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
+_TREND_CACHE: dict = {}   # symbol -> (ساعة آخر إغلاق مكتمل، الحالة)
+
+
+def trend_state(symbol: str, now: Optional[float] = None) -> Optional[str]:
+    """'above' أو 'below' أو 'flat' من شموع الساعة المكتملة فقط. None إن تعذرت البيانات.
+
+    لا دخول جديد إلا عند 'above'. الخروج من مركز مفتوح عند 'below' فقط.
+    """
+    pair = TREND_PAIRS.get(symbol)
+    if pair is None:
+        return None
+    now = time.time() if now is None else now
+    hour = int(now) // 3600
+    cached = _TREND_CACHE.get(symbol)
+    if cached and cached[0] == hour:
+        return cached[1]
+    rows = tr._http_json(f"{TREND_KLINES_URL}?symbol={pair}&interval=1h&limit=1000")
+    if not isinstance(rows, list):
+        return None
+    closes = []
+    now_ms = now * 1000
+    try:
+        for k in rows:
+            if int(k[6]) >= now_ms:
+                continue          # شمعة الساعة الحالية لم تُغلق بعد
+            close = float(k[4])
+            if not (close > 0) or close != close or close == float("inf"):
+                return None
+            closes.append(close)
+    except (TypeError, ValueError, IndexError):
+        return None
+    window = 720
+    if len(closes) < window:
+        return None
+    avg = sum(closes[-window:]) / window
+    last = closes[-1]
+    state = "above" if last > avg else "below" if last < avg else "flat"
+    _TREND_CACHE[symbol] = (hour, state)
+    return state
+
+
+def _trend_enabled(room) -> bool:
+    return bool(getattr(room.cfg, "trend_rule", False))
+
+
+def apply_trend_exit(room: ChiefOrchestrator, symbol: str):
+    """يغلق مركزاً مفتوحاً إذا نزل آخر إغلاق ساعة تحت متوسط 720 ساعة. لا يفتح مراكز."""
+    if not _trend_enabled(room) or symbol not in room.portfolio.positions:
+        return None
+    if trend_state(symbol) != "below":
+        return None
+    pos = room.portfolio.positions[symbol]
+    price = pos.last_price
+    closed = room.executor.close_position(symbol, price, "خروج اتجاه: إغلاق الساعة تحت متوسط 720 ساعة")
+    log_closed_trade(closed)
+    print(f"[{symbol}] خروج اتجاه: آخر إغلاق ساعة تحت متوسط 720 ساعة.")
+    return closed
 
 # ============================================================
 # الفحص
@@ -283,6 +352,8 @@ def _scan_symbol(room: ChiefOrchestrator, symbol: str, mint: str, category: str,
         print(f"[{symbol}] أعمق مجمّع خامل (لا صفقات خلال الساعة)؛ فحص وقف المركز بسعر مجمّع نشط.")
         closed_trade = monitor_open_position(room, symbol, mint)
         if symbol in room.portfolio.positions:
+            apply_trend_exit(room, symbol)
+        if symbol in room.portfolio.positions:
             pos = room.portfolio.positions[symbol]
             print(f"[{symbol}] مراقبة {kind} القائم | الدخول {pos.entry:.8g} | "
                   f"آخر سعر {pos.last_price:.8g} | الوقف {pos.stop:.8g}")
@@ -290,6 +361,10 @@ def _scan_symbol(room: ChiefOrchestrator, symbol: str, mint: str, category: str,
     closed_trade = room.executor.on_price(symbol, opp.price)
     if closed_trade is not None:
         log_closed_trade(closed_trade)
+    elif symbol in room.portfolio.positions:
+        trend_closed = apply_trend_exit(room, symbol)
+        if trend_closed is not None:
+            closed_trade = trend_closed
     print(f"\n### {symbol} @ {opp.price:.6g} | سيولة ${opp.liquidity_usd:,.0f} | "
           f"انزلاق {round(opp.sell_slippage_pct, 2) if opp.sell_slippage_pct is not None else '؟'}% | "
           f"top10 {opp.top10_pct if opp.top10_pct is not None else '؟'}%")
@@ -304,7 +379,11 @@ def _scan_symbol(room: ChiefOrchestrator, symbol: str, mint: str, category: str,
               f"آخر سعر {pos.last_price:.8g} | الوقف {pos.stop:.8g}")
         return
 
-    decision = room.evaluate(opp)
+    if _trend_enabled(room):
+        state = trend_state(symbol)
+        decision = room.evaluate(opp, trend_ok=(True if state == "above" else False if state in ("below", "flat") else None))
+    else:
+        decision = room.evaluate(opp)
     log_decision(opp, decision)
     print(f"أخبار: {len(opp.news)} | النتيجة: {decision.action} | الدرجة {decision.weighted_score}")
 

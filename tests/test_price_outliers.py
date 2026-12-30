@@ -34,6 +34,9 @@ class PriceOutlierTests(unittest.TestCase):
         self.addCleanup(p.stop)
         cfg = tr.TradingConfig()
         cfg.paper_mode = True
+        trend = patch.object(live_feed, "trend_state", return_value="above")
+        trend.start()
+        self.addCleanup(trend.stop)
         with contextlib.redirect_stdout(io.StringIO()):
             self.room = tr.ChiefOrchestrator(cfg, tr.Notifier())
         self.good = [pool(0.1917, 1_358_775), pool(0.1920, 399_210), pool(0.1921, 154_276)]

@@ -48,6 +48,7 @@ def _secret():
 class TrailingStopPersistedTests(unittest.TestCase):
     def test_trailing_stop_and_breakeven_survive_restart(self):
         _c, _p, engine, _s = _engine()
+        engine.cfg.trend_rule = False   # الوقف المتحرك يبقى عند إيقاف قاعدة الاتجاه
         opp = make_opportunity("JUP"); opp.mint = "M"
         with patch.object(tr, "emergency_stop_active", return_value=False):
             engine.open_position(opp, 0.01, 1.0)

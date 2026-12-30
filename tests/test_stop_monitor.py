@@ -28,6 +28,9 @@ class StopMonitorTests(unittest.TestCase):
             self.addCleanup(p.stop)
         cfg = tr.TradingConfig()
         cfg.paper_mode = True
+        trend = patch.object(live_feed, "trend_state", return_value="above")
+        trend.start()
+        self.addCleanup(trend.stop)
         self.room = tr.ChiefOrchestrator(cfg, tr.Notifier())
 
     def open_jup(self, entry=1.0, stop=0.92):
