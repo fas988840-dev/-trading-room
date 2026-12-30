@@ -69,7 +69,8 @@ def main(argv: List[str]) -> int:
         swapper = live_executor.LiveSwapper(cfg, secret)
         # STOP.txt لا يمنع التشغيل: يمنع الشراء فقط (evaluate وbuy يفحصانه)، وتبقى مراقبة وقف المراكز المفتوحة.
         swapper.assert_allowed(False)
-    except (live_executor.LiveTradingBlocked, live_executor.PendingSellsCorrupt) as exc:
+    except (live_executor.LiveTradingBlocked, live_executor.PendingSellsCorrupt,
+            live_executor.PendingBuysCorrupt) as exc:
         print(f"الحي محظور: {exc}")
         return 2
     if tr.emergency_stop_active():
@@ -99,6 +100,19 @@ def main(argv: List[str]) -> int:
         return 2
     if restored:
         print(f"استُعيد {restored} مركز حي من live_positions.json (الوقف يعمل عليها).")
+    try:
+        adopted = room.executor.adopt_pending_buys(swapper)
+    except Exception as exc:  # noqa: BLE001 - لا نتابع دخولاً جديداً إن تعذر حسم شراء سابق
+        try:
+            with open(live_executor.STOP_FILE, "a", encoding="utf-8"):
+                pass
+        except OSError:
+            pass
+        print(f"تعذر حسم شراء معلّق: {type(exc).__name__}: {tr.redact_secrets(str(exc))} "
+              "أُنشئ STOP.txt لمنع الدخول الجديد.")
+        adopted = 0
+    if adopted:
+        print(f"استُعيد {adopted} شراء وصل ولم يكن مركزه محفوظاً (الوقف يعمل عليه).")
     print(f"المحفظة {swapper.address[:4]}...{swapper.address[-4:]} | الرصيد {cfg.start_sol:.5f} SOL | "
           f"سقف الصفقة {cfg.live_max_trade_sol} SOL | احتياطي الرسوم {cfg.gas_reserve_sol} SOL")
     if cfg.start_sol < cfg.gas_reserve_sol + cfg.min_trade_sol:

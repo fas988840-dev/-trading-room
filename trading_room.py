@@ -649,8 +649,13 @@ class ExecutionEngine:
         available = self.portfolio.available_sol()
         if size_sol < self.cfg.min_trade_sol or size_sol + tip_sol > available + 1e-9:
             raise RuntimeError("الحجم + الإكرامية خارج المتاح أو أقل من الحد الأدنى (احتياطي الرسوم محمي).")
-        fill = self.swapper.buy(opp.mint, size_sol, emergency_stop_active())
         stop = opp.price * (1 - self.cfg.initial_stop_pct)
+        # يُحفظ مع الشراء المعلّق حتى يمكن استعادة المركز إن انقطعت العملية قبل حفظه.
+        self.swapper._buy_meta = {"symbol": opp.symbol, "entry": opp.price, "stop": stop}
+        try:
+            fill = self.swapper.buy(opp.mint, size_sol, emergency_stop_active())
+        finally:
+            self.swapper._buy_meta = None
         spent = fill.sol_delta / jito_sender.LAMPORTS_PER_SOL if fill.sol_delta > 0 else size_sol + tip_sol
         pos = Position(symbol=opp.symbol, entry=opp.price, margin_sol=size_sol, leverage=1.0,
                        stop=stop, peak=opp.price, last_price=opp.price,
@@ -660,6 +665,9 @@ class ExecutionEngine:
         self.portfolio.positions[opp.symbol] = pos
         self.portfolio.traded_symbols.add(opp.symbol)
         self.save_live_state()
+        clear = getattr(self.swapper, "clear_pending_buy", None)
+        if clear is not None:
+            clear(opp.mint)
         self.notifier.send(
             f"[فتح صفقة - حقيقي] {opp.symbol} | حجم {size_sol:.6f} SOL | "
             f"وقف أولي {stop:.8f} | tx {fill.signature}")
@@ -699,6 +707,45 @@ class ExecutionEngine:
             self.portfolio.positions[sym] = pos
             self.portfolio.traded_symbols.add(sym)
         return len(restored)
+
+
+    def adopt_pending_buys(self, swapper) -> int:
+        """يستعيد شراءً حياً وصل ولم يُحفظ مركزه، ويمنع الدخول الجديد إن بقي الشراء غير محسوم.
+
+        يُرجع عدد المراكز التي استُعيدت. لا يرسل أي شراء.
+        """
+        adopted = 0
+        for mint, status, fill, pending in swapper.settle_pending_buys():
+            symbol = pending.get("symbol") or ""
+            if symbol and symbol in self.portfolio.positions:
+                swapper.clear_pending_buy(mint)
+                continue
+            if status == "landed":
+                if not symbol or pending.get("entry") in (None, 0):
+                    swapper._halt(f"شراء وصل ولم يُعرف مركزه: {mint}")
+                    self.notifier.send(
+                        f"[تحذير] شراء {mint} وصل ولم تُحفظ بيانات المركز. أُنشئ STOP.txt. راجع المحفظة يدوياً.")
+                    continue
+                entry = float(pending["entry"])
+                stop = float(pending["stop"]) if pending.get("stop") else entry * (1 - self.cfg.initial_stop_pct)
+                size_sol = float(pending.get("size_sol") or 0.0)
+                spent = fill.sol_delta / jito_sender.LAMPORTS_PER_SOL if fill.sol_delta > 0 else size_sol
+                pos = Position(symbol=symbol, entry=entry, margin_sol=size_sol, leverage=1.0,
+                               stop=stop, peak=entry, last_price=entry,
+                               mint=mint, token_amount=fill.out_amount, live=True,
+                               fee_sol=max(0.0, spent - size_sol), cost_sol=spent)
+                self.portfolio.positions[symbol] = pos
+                self.portfolio.traded_symbols.add(symbol)
+                self.save_live_state()
+                swapper.clear_pending_buy(mint)
+                adopted += 1
+                self.notifier.send(
+                    f"[استعادة شراء] {symbol} وصل بعد انقطاع قبل حفظ المركز. أُعيد تحت مراقبة الوقف.")
+            elif status == "unresolved":
+                swapper._halt(f"شراء غير محسوم: {pending.get('signature') or mint}")
+                self.notifier.send(
+                    f"[تحذير] شراء سابق لـ {symbol or mint} ما زال معلّقاً. أُنشئ STOP.txt ولن يُرسل شراء ثانٍ.")
+        return adopted
 
     def enable_live(self, swapper) -> None:
         """يربط منفّذ Jupiter/Jito. بدونه يبقى الحي مرفوضاً."""

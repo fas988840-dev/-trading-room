@@ -34,6 +34,8 @@ LAMPORTS_PER_SOL = jito_sender.LAMPORTS_PER_SOL
 STOP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "STOP.txt")
 # بيع أُرسل ولم يُعرف مصيره بعد، محفوظاً على القرص حتى لا تنساه إعادة التشغيل فترسل بيعاً ثانياً.
 PENDING_SELLS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_pending_sells.json")
+# شراء أُرسل ولم يُحفظ مركزه بعد، محفوظاً على القرص حتى لا تنساه إعادة التشغيل فتشتري مرة ثانية أو تترك العملة بلا وقف.
+PENDING_BUYS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_pending_buys.json")
 
 
 class LiveTradingBlocked(RuntimeError):
@@ -42,6 +44,10 @@ class LiveTradingBlocked(RuntimeError):
 
 class PendingSellsCorrupt(RuntimeError):
     """ملف البيوع المعلّقة موجود لكن لا يمكن قراءته."""
+
+
+class PendingBuysCorrupt(RuntimeError):
+    """ملف الشراء المعلّق موجود لكن لا يمكن قراءته."""
 
 
 @dataclass
@@ -82,6 +88,8 @@ class LiveSwapper:
         self._seed, self.address = solana_signer.load_keypair(secret)
         self._sent_at = None            # وقت آخر محاولة إرسال؛ None = لم نصل إلى الإرسال
         self._pending_sells = self._load_pending_sells()   # {mint: بيانات بيع أُرسل ولم يُعرف مصيره بعد}
+        self._pending_buys = self._load_pending_buys()     # {mint: بيانات شراء أُرسل ولم يُحفظ مركزه بعد}
+        self._buy_meta = None                              # رمز وسعر الدخول اللذان يمررهما محرك التنفيذ قبل الشراء
 
     def _load_pending_sells(self) -> dict:
         try:
@@ -108,6 +116,88 @@ class LiveSwapper:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(self._pending_sells, fh)
         os.replace(tmp, PENDING_SELLS_FILE)
+
+    def _load_pending_buys(self) -> dict:
+        try:
+            with open(PENDING_BUYS_FILE, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise PendingBuysCorrupt("live_pending_buys.json غير قابل للقراءة؛ راجع المحفظة يدوياً.") from exc
+        needed = {"balance", "sol_before", "size_sol", "signature", "sent_at"}
+        if not isinstance(data, dict) or not all(isinstance(v, dict) and needed <= set(v) for v in data.values()):
+            raise PendingBuysCorrupt("live_pending_buys.json بصيغة غير متوقعة؛ راجع المحفظة يدوياً.")
+        return data
+
+    def _save_pending_buys(self) -> None:
+        if not self._pending_buys:
+            try:
+                os.remove(PENDING_BUYS_FILE)
+            except FileNotFoundError:
+                pass
+            return
+        tmp = PENDING_BUYS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(self._pending_buys, fh)
+        os.replace(tmp, PENDING_BUYS_FILE)
+
+    def clear_pending_buy(self, mint: str) -> None:
+        """يُستدعى بعد حفظ المركز على القرص، أو بعد التأكد أن الشراء لم يتم."""
+        if mint in self._pending_buys:
+            del self._pending_buys[mint]
+            self._save_pending_buys()
+
+    def pending_buy_mints(self) -> list:
+        return list(self._pending_buys)
+
+    def _resolve_pending_buy(self, mint: str, balance: int):
+        """يحسم شراءً سابقاً: FillResult إن وصل، None إن جاز الشراء من جديد، وخطأ إن بقي معلّقاً."""
+        pending = self._pending_buys.get(mint)
+        if pending is None:
+            return None
+        if balance > pending["balance"]:
+            got = balance - pending["balance"]
+            spent = max(0, pending["sol_before"] - self.sol_balance())
+            return FillResult(pending["signature"] or "", int(pending["size_sol"] * LAMPORTS_PER_SOL), got, spent)
+        status = None
+        if pending["signature"]:
+            res = _rpc("getSignatureStatuses", [[pending["signature"]], {"searchTransactionHistory": True}])
+            status = ((res or {}).get("value") or [None])[0]
+        failed = bool(status and status.get("err"))
+        expired = status is None and time.time() - pending["sent_at"] >= TX_EXPIRY_S
+        if not (failed or expired):
+            raise RuntimeError("شراء سابق ما زال معلّقاً؛ لن يُرسل شراء ثانٍ حتى يُعرف مصيره.")
+        self.clear_pending_buy(mint)
+        return None
+
+    def settle_pending_buys(self) -> list:
+        """عند البدء: يعيد عمليات الشراء التي وصلت ولم يُحفظ مركزها، ويمنع الدخول إن بقي شراء غير محسوم.
+
+        كل عنصر: (mint, الحالة, fill أو None, بيانات الشراء).
+        الحالة: landed أو failed أو unresolved.
+        """
+        results = []
+        for mint, pending in list(self._pending_buys.items()):
+            balance = self.token_balance(mint)
+            if balance > pending["balance"]:
+                got = balance - pending["balance"]
+                spent = max(0, pending["sol_before"] - self.sol_balance())
+                fill = FillResult(pending["signature"] or "", int(pending["size_sol"] * LAMPORTS_PER_SOL), got, spent)
+                results.append((mint, "landed", fill, pending))
+                continue
+            status = None
+            if pending["signature"]:
+                res = _rpc("getSignatureStatuses", [[pending["signature"]], {"searchTransactionHistory": True}])
+                status = ((res or {}).get("value") or [None])[0]
+            failed = bool(status and status.get("err"))
+            expired = status is None and time.time() - pending["sent_at"] >= TX_EXPIRY_S
+            if failed or expired:
+                self.clear_pending_buy(mint)
+                results.append((mint, "failed", None, pending))
+            else:
+                results.append((mint, "unresolved", None, pending))
+        return results
 
     # ---------- بوابات الأمان ----------
     def assert_allowed(self, stop_active: bool, size_sol: float = 0.0) -> None:
@@ -230,7 +320,31 @@ class LiveSwapper:
         if mint == WSOL_MINT:
             raise LiveTradingBlocked("لا يمكن شراء SOL بـ SOL.")
         tok_before, sol_before = self.token_balance(mint), self.sol_balance()
-        sig = self._submit(WSOL_MINT, mint, int(size_sol * LAMPORTS_PER_SOL))
+        earlier = self._resolve_pending_buy(mint, tok_before)
+        if earlier is not None:
+            return earlier
+        meta = dict(self._buy_meta or {})
+        pending = {
+            "balance": tok_before, "sol_before": sol_before, "size_sol": size_sol,
+            "signature": None, "sent_at": time.time(),
+            "symbol": meta.get("symbol", ""), "entry": meta.get("entry"),
+            "stop": meta.get("stop"),
+        }
+        # يُحفظ قبل الإرسال: إن انقطعت العملية أثناء الإرسال يبقى الشراء معروفاً بعد إعادة التشغيل.
+        self._pending_buys[mint] = pending
+        self._save_pending_buys()
+        self._sent_at = None
+        try:
+            sig = pending["signature"] = self._submit(WSOL_MINT, mint, int(size_sol * LAMPORTS_PER_SOL))
+        except Exception:
+            if self._sent_at is None:
+                self.clear_pending_buy(mint)   # لم يصل الإرسال، فلا شيء معلّق
+            else:
+                pending["sent_at"] = self._sent_at
+                self._save_pending_buys()
+            raise
+        pending["sent_at"] = self._sent_at or time.time()
+        self._save_pending_buys()
         if not self._confirm(sig):
             # لا نعرف مصير المعاملة: نراجع رصيد المحفظة قبل أن ننسى العملية
             bal = self._wait_balance(mint, lambda b: b > tok_before)
