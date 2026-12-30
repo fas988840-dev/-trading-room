@@ -20,6 +20,8 @@ live_positions.json
 live_positions.json.tmp
 live_pending_sells.json
 live_pending_sells.json.tmp
+live_pending_buys.json
+live_pending_buys.json.tmp
 price_history.csv
 decisions*.csv
 closed_trades*.csv

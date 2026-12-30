@@ -20,6 +20,7 @@ def setUpModule():
     unittest.addModuleCleanup(tmp.cleanup)
     for target, name, fname in ((tr.ExecutionEngine, "LIVE_STATE_FILE", "live.json"),
                                 (le, "PENDING_SELLS_FILE", "pending.json"),
+                                (le, "PENDING_BUYS_FILE", "pending_buys.json"),
                                 (le, "STOP_FILE", "STOP.txt")):
         p = patch.object(target, name, os.path.join(tmp.name, fname))
         p.start()
