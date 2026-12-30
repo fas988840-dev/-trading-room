@@ -37,3 +37,8 @@ backtest_data/
 
 # نية تجهيز التداول من اللوحة (تسجيل فقط)
 live_start_intent.txt
+
+# حالة أزرار التشغيل والإلغاء في اللوحة
+live_runner.pid
+live_runner.log
+live_control_notice.txt
