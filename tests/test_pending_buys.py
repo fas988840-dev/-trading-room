@@ -167,5 +167,119 @@ class PendingBuyTests(unittest.TestCase):
         os.remove(le.PENDING_BUYS_FILE)
 
 
+    def _interrupted(self):
+        sw = self._swapper()
+        sw._buy_meta = {"symbol": "JUP", "entry": 2.0, "stop": 1.84}
+        sw.token_balance = MagicMock(return_value=10)
+        sw.sol_balance = MagicMock(return_value=2_000_000_000)
+        sw._submit = MagicMock(return_value="SIG")
+        sw._confirm = MagicMock(side_effect=OSError("network"))
+        with self.assertRaises(OSError):
+            sw.buy("MINT", 0.02, False)
+        return sw
+
+    def test_confirmation_error_blocks_other_tokens(self):
+        sw = self._interrupted()
+        self.assertTrue(os.path.exists(le.STOP_FILE))
+        sw._submit.reset_mock()
+        # حتى لو حُذف ملف الإيقاف، يبقى الشراء المعلّق مانعاً لأي شراء جديد.
+        os.remove(le.STOP_FILE)
+        with self.assertRaises(le.LiveTradingBlocked):
+            sw.buy("OTHER", 0.01, False)
+        sw._submit.assert_not_called()
+        restarted = self._swapper()
+        self.assertEqual(restarted._pending_buys["MINT"]["wallet"], sw.address)
+
+    def test_submission_error_blocks_all_entries(self):
+        sw = self._swapper()
+        sw.token_balance = MagicMock(return_value=0)
+        sw.sol_balance = MagicMock(return_value=2_000_000_000)
+
+        def fail(*args):
+            sw._sent_at = 1
+            raise OSError("send uncertain")
+        sw._submit = fail
+        with self.assertRaises(OSError):
+            sw.buy("MINT", 0.02, False)
+        self.assertTrue(os.path.exists(le.STOP_FILE))
+        self.assertIn("MINT", self._swapper()._pending_buys)
+
+    def test_other_wallet_cannot_adopt_pending_buy(self):
+        self._interrupted()
+        with open(le.PENDING_BUYS_FILE, encoding="utf-8") as fh:
+            original = fh.read()
+        for wallet in ("another-wallet", None):
+            data = json.loads(original)
+            if wallet is None:
+                del data["MINT"]["wallet"]
+            else:
+                data["MINT"]["wallet"] = wallet
+            with open(le.PENDING_BUYS_FILE, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            sw = self._swapper()
+            sw.token_balance = MagicMock(return_value=80)
+            sw.sol_balance = MagicMock(return_value=2_000_000_000)
+            sw._submit = MagicMock()
+            notifier = MagicMock()
+            engine = tr.ExecutionEngine(self.cfg, tr.Portfolio(self.cfg), notifier)
+            with self.assertRaises(RuntimeError):
+                engine.adopt_pending_buys(sw)
+            with self.assertRaises(RuntimeError):
+                sw.buy("MINT", 0.02, False)
+            self.assertEqual(engine.portfolio.positions, {})
+            self.assertIn("MINT", self._swapper()._pending_buys)
+            sw._submit.assert_not_called()
+            sw.token_balance.assert_not_called()
+
+    def test_running_loop_adopts_late_fill_without_restart(self):
+        import contextlib
+        import io
+        import run_live
+        sw = self._interrupted()
+        os.remove(le.STOP_FILE)
+        state = {"cycle": 0, "balance": 10}
+        sw.token_balance = MagicMock(side_effect=lambda mint: state["balance"])
+        sw.sol_balance = MagicMock(return_value=1_980_000_000)
+        sw._submit = MagicMock()
+        seen = []
+
+        def scan(room):
+            seen.append((state["cycle"], dict(room.portfolio.positions)))
+            if "JUP" in room.portfolio.positions:
+                # إنهاء الاختبار بعد التأكد من مراقبة المركز المستعاد.
+                sw._submit.assert_not_called()
+                room.portfolio.positions.pop("JUP")
+
+        def sleep(_):
+            state["cycle"] += 1
+            if state["cycle"] == 2:
+                state["balance"] = 80
+            if state["cycle"] > 5:
+                raise AssertionError("late fill was not recovered")
+
+        with patch.dict(os.environ, {"SOLANA_SECRET_KEY": _secret()}), \
+             patch.object(le, "LiveSwapper", return_value=sw), \
+             patch.object(run_live, "_balance_sol", return_value=1.98), \
+             patch.object(run_live.live_feed, "scan_once", side_effect=scan), \
+             patch.object(le, "_rpc", return_value={"value": [None]}), \
+             patch.object(tr, "emergency_stop_active", side_effect=lambda: os.path.exists(le.STOP_FILE)), \
+             patch.object(run_live.time, "sleep", side_effect=sleep), \
+             patch.object(tr.Notifier, "send") as send, \
+             contextlib.redirect_stdout(io.StringIO()):
+            code = run_live.main(["--i-understand", "--loop", "60"])
+        self.assertEqual(code, 0)
+        self.assertEqual([c for c, _ in seen], [0, 1, 2])
+        self.assertNotIn("JUP", seen[0][1])
+        self.assertNotIn("JUP", seen[1][1])
+        recovered = seen[2][1]["JUP"]
+        self.assertTrue(recovered.live)
+        self.assertEqual(recovered.token_amount, 70)
+        self.assertAlmostEqual(recovered.stop, 1.84)
+        self.assertFalse(os.path.exists(le.PENDING_BUYS_FILE))
+        sw._submit.assert_not_called()
+        warnings = [c for c in send.call_args_list if "ما زال معلّقاً" in str(c)]
+        self.assertEqual(len(warnings), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -717,21 +717,36 @@ class ExecutionEngine:
         return len(restored)
 
 
+    def _warn_pending_buy(self, swapper, mint: str, kind: str, message: str) -> None:
+        warnings = getattr(self, "_pending_buy_warnings", None)
+        if warnings is None:
+            warnings = self._pending_buy_warnings = {}
+        record = getattr(swapper, "_pending_buys", {}).get(mint, {})
+        key = (kind, record.get("sent_at"), record.get("signature"))
+        if warnings.get(mint) != key:
+            warnings[mint] = key
+            self.notifier.send(message)
+
     def adopt_pending_buys(self, swapper) -> int:
         """يستعيد شراءً حياً وصل ولم يُحفظ مركزه، ويمنع الدخول الجديد إن بقي الشراء غير محسوم.
 
         يُرجع عدد المراكز التي استُعيدت. لا يرسل أي شراء.
         """
         adopted = 0
-        for mint, status, fill, pending in swapper.settle_pending_buys():
+        warnings = getattr(self, "_pending_buy_warnings", {})
+        for old_mint in list(warnings):
+            if old_mint not in getattr(swapper, "_pending_buys", {}):
+                del warnings[old_mint]
+        settled = swapper.settle_pending_buys()
+        for mint, status, fill, pending in settled:
             symbol = pending.get("symbol") or ""
             if symbol and symbol in self.portfolio.positions:
                 swapper.clear_pending_buy(mint)
                 continue
             if status == "landed":
                 if not symbol or pending.get("entry") in (None, 0):
-                    swapper._halt(f"شراء وصل ولم يُعرف مركزه: {mint}")
-                    self.notifier.send(
+                    swapper._halt_if_needed(f"شراء وصل ولم يُعرف مركزه: {mint}")
+                    self._warn_pending_buy(swapper, mint, "missing",
                         f"[تحذير] شراء {mint} وصل ولم تُحفظ بيانات المركز. أُنشئ STOP.txt. راجع المحفظة يدوياً.")
                     continue
                 entry = float(pending["entry"])
@@ -750,8 +765,8 @@ class ExecutionEngine:
                 self.notifier.send(
                     f"[استعادة شراء] {symbol} وصل بعد انقطاع قبل حفظ المركز. أُعيد تحت مراقبة الوقف.")
             elif status == "unresolved":
-                swapper._halt(f"شراء غير محسوم: {pending.get('signature') or mint}")
-                self.notifier.send(
+                swapper._halt_if_needed(f"شراء غير محسوم: {pending.get('signature') or mint}")
+                self._warn_pending_buy(swapper, mint, "unresolved",
                     f"[تحذير] شراء سابق لـ {symbol or mint} ما زال معلّقاً. أُنشئ STOP.txt ولن يُرسل شراء ثانٍ.")
         return adopted
 
