@@ -4,6 +4,10 @@ backtest.py
 اختبار قواعد الغرفة على أسعار تاريخية حقيقية. قراءة فقط: لا محفظة، لا مفاتيح، لا أوامر.
 
 ما يُختبر:
+قاعدة الاتجاه (المستخدمة حالياً، TradingConfig.trend_rule):
+- الدخول إذا كان آخر إغلاق ساعة فوق متوسط trend_window_hours، والخروج إذا نزل تحته، مع الوقف الأولي فقط.
+
+القواعد السابقة (للمقارنة):
 - الدخول: درجة وكيل التحليل الفني (TechnicalAnalyst) على إغلاقات الساعة >= الحد.
 - الخروج: قواعد ExecutionEngine نفسها (وقف أولي، تأمين، وقف متحرك) بفحص السعر كل 5 دقائق.
 - التكلفة: نسبة تُخصم عند الشراء وعند البيع (رسوم المبادلة + الانزلاق + إكرامية Jito).
@@ -131,15 +135,44 @@ def find_exit(c: Candles, entry_i: int, cfg: tr.TradingConfig) -> Tuple[int, str
     return len(c.close) - 1, "نهاية الفترة"
 
 
+def hourly_trend(c: Candles, window: int) -> Dict[int, bool]:
+    """{فهرس أول شمعة بعد إغلاق الساعة: هل الإغلاق فوق متوسط آخر window ساعة؟} كما في live_feed.trend_state."""
+    closes: List[float] = []
+    total, trend = 0.0, {}
+    for i in range(1, len(c.time)):
+        hour, previous = c.time[i] // HOUR, c.time[i - 1] // HOUR
+        if hour == previous:
+            continue
+        closes.append(c.close[i - 1])
+        total += closes[-1] - (closes[-window - 1] if len(closes) > window else 0.0)
+        if len(closes) >= window and hour == previous + 1:
+            average = total / window
+            if closes[-1] != average:                 # عند التساوي لا دخول ولا خروج
+                trend[i] = closes[-1] > average
+    return trend
+
+
+def find_trend_exit(c: Candles, entry_i: int, cfg: tr.TradingConfig, trend: Dict[int, bool]) -> Tuple[int, str]:
+    """الوقف الأولي عند كل إغلاق 5 دقائق، وخروج الاتجاه في أول فحص بعد إغلاق ساعة تحت المتوسط."""
+    stop = c.open[entry_i] * (1 - cfg.initial_stop_pct)
+    for i in range(entry_i, len(c.close)):
+        if c.close[i] <= stop:
+            return i, "وقف خسارة أولي"
+        if trend.get(i) is False:
+            return i, "خروج اتجاه"
+    return len(c.close) - 1, "نهاية الفترة"
+
+
 def run(c: Candles, wants_entry: Callable[[int], bool], points: List[int], cfg: tr.TradingConfig,
-        cost_pct: float, exits: Dict[int, Tuple[int, str]]) -> List[Trade]:
+        cost_pct: float, exits: Dict[int, Tuple[int, str]],
+        exit_rule: Optional[Callable[[int], Tuple[int, str]]] = None) -> List[Trade]:
     """مركز واحد في كل وقت؛ الدخول بسعر فتح الشمعة التالية للإشارة."""
     trades, free_from, cost = [], 0, cost_pct / 100
     for i in points:
         if i < free_from or not wants_entry(i):
             continue
         if i not in exits:
-            exits[i] = find_exit(c, i, cfg)
+            exits[i] = exit_rule(i) if exit_rule else find_exit(c, i, cfg)
         j, reason = exits[i]
         entry, out = c.open[i], c.close[j]
         trades.append(Trade(i, j, entry, out, reason, out * (1 - cost) / (entry * (1 + cost)) - 1))
@@ -196,6 +229,35 @@ def pct(x: float) -> str:
     return f"{x * 100:+.1f}%"
 
 
+VALIDATION_FROM = 1777507200      # 2026-04-30 UTC: قاعدة الاتجاه اختيرت على ما قبله فقط
+
+
+def report_trend(symbol: str, c: Candles, sol: Optional[Candles], cfg: tr.TradingConfig) -> None:
+    """القاعدة التي تتداول بها الغرفة فعلاً."""
+    trend = hourly_trend(c, cfg.trend_window_hours)
+    points, exits = sorted(trend), {}
+    rule = lambda i: find_trend_exit(c, i, cfg, trend)
+    trades = run(c, lambda i: trend[i], points, cfg, COST_PCT, exits, rule)
+    print("-" * 60)
+    print(f"{symbol} | قاعدة الاتجاه {cfg.trend_window_hours} ساعة (المستخدمة حالياً)")
+    if not trades:
+        print("لا صفقات")
+        return
+    returns = [t.net for t in trades]
+    print(f"   {pct(compound(returns))} | أكبر هبوط {pct(max_drawdown(c, trades))} | صفقات {len(trades)} | "
+          f"رابحة {sum(r > 0 for r in returns) / len(returns) * 100:.0f}% | متوسط الصفقة {pct(sum(returns) / len(returns))}")
+    if sol is not None:
+        print(f"   مقوّمة بـ SOL: {pct(compound(in_sol(c, sol, trades)))} (الاحتفاظ بـ SOL = 0%)")
+    free = compound([t.net for t in run(c, lambda i: trend[i], points, cfg, 0.0, exits, rule)])
+    print(f"   بلا أي تكلفة: {pct(free)}")
+    cut = bisect.bisect_left(c.time, VALIDATION_FROM)
+    if 0 < cut < len(c.time) - 1:
+        late = Candles(c.time[cut:], c.open[cut:], c.close[cut:])
+        after = [t.net for t in trades if t.entry_i >= cut]
+        print(f"   بعد 2026-04-30 (لم تُستخدم في الاختيار): {pct(compound(after))} ({len(after)} صفقة) | "
+              f"الاحتفاظ {pct(hold(late, COST_PCT).net)}")
+
+
 def report(symbol: str, c: Candles, sol: Optional[Candles], cfg: tr.TradingConfig) -> None:
     rng = random.Random(7)
     scores = hourly_scores(c, cfg)
@@ -215,7 +277,7 @@ def report(symbol: str, c: Candles, sol: Optional[Candles], cfg: tr.TradingConfi
     wins = [r for r in returns if r > 0]
     low, high = mean_interval(returns, rng)
     busy = sum(t.exit_i - t.entry_i + 1 for t in trades) / len(c.time)
-    print(f"القواعد (حد {ENTRY_SCORE:.0f}، تكلفة {COST_PCT}% لكل جهة): {pct(total)} | "
+    print(f"القواعد السابقة (حد {ENTRY_SCORE:.0f}، تكلفة {COST_PCT}% لكل جهة): {pct(total)} | "
           f"أكبر هبوط {pct(max_drawdown(c, trades))}")
     print(f"   صفقات {len(trades)} | رابحة {len(wins) / len(trades) * 100:.0f}% | داخل السوق {busy * 100:.0f}% من الوقت")
     print(f"   متوسط الصفقة {pct(sum(returns) / len(returns))} (مجال 95%: {pct(low)} إلى {pct(high)}) | "
@@ -259,7 +321,9 @@ def main(argv: List[str]) -> int:
     data = {symbol: download(symbol, days) for symbol in PAIRS}
     print("اختبار تاريخي: الجزء الفني وإدارة الصفقة فقط، بلا حيتان ولا أخبار ولا نسبة سيولة")
     for symbol, candles in data.items():
-        report(symbol, candles, None if symbol == "SOL" else data["SOL"], cfg)
+        sol = None if symbol == "SOL" else data["SOL"]
+        report(symbol, candles, sol, cfg)
+        report_trend(symbol, candles, sol, cfg)
     print("=" * 60)
     print("الأداء السابق لا يضمن المستقبل، وأسعار Binance قد تختلف قليلاً عن Jupiter.")
     return 0

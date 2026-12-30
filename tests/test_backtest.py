@@ -51,6 +51,44 @@ class RuleTests(unittest.TestCase):
             reasons.add(expected[1])
         self.assertTrue({"وقف متحرك", "وقف خسارة أولي"} <= reasons)
 
+    def test_trend_matches_live_rule_and_engine(self):
+        """المرجع: live_feed.trend_state وExecutionEngine، حتى يختبر الاختبار التاريخي ما تتداول به الغرفة."""
+        import live_feed
+        cfg = tr.TradingConfig()
+        cfg.trend_window_hours = window = 5
+        reasons = set()
+        for seed in range(12):
+            c = walk(seed)
+            trend = bt.hourly_trend(c, window)
+            hours = {}
+            for t, close in zip(c.time, c.close):
+                hours[t // 3600] = close
+            for i in sorted(trend)[:15]:
+                now = c.time[i]
+                rows = [[h * 3600000, 0, 0, 0, str(p), 0, h * 3600000 + 3599999] for h, p in sorted(hours.items())
+                        if h <= now // 3600]
+                live_feed._TREND_CACHE.clear()
+                with patch.object(tr, "_http_json", return_value=rows):
+                    state = live_feed.trend_state("SOL", now=now, window=window)
+                self.assertEqual(trend[i], state == "above")
+            live_feed._TREND_CACHE.clear()
+            start = next((i for i in sorted(trend) if trend[i]), None)
+            if start is None:
+                continue
+            engine = tr.ExecutionEngine(cfg, tr.Portfolio(cfg), tr.Notifier())
+            opp = tr.Opportunity("X", "main", c.open[start], 1e6, 1e3, True, True, [], [], [1.0] * 10)
+            expected = (len(c.close) - 1, "نهاية الفترة")
+            with contextlib.redirect_stdout(io.StringIO()), patch.object(tr, "emergency_stop_active", return_value=False):
+                engine.open_position(opp, 0.02, 1.0)
+                for i in range(start, len(c.close)):
+                    closed = engine.on_price("X", c.close[i])
+                    if closed or trend.get(i) is False:
+                        expected = (i, closed.reason if closed else "خروج اتجاه")
+                        break
+            self.assertEqual(bt.find_trend_exit(c, start, cfg, trend), expected)
+            reasons.add(expected[1])
+        self.assertIn("خروج اتجاه", reasons)
+
     def test_scores_do_not_use_future_prices(self):
         c = walk(1, 600)
         full = bt.hourly_scores(c, self.cfg)

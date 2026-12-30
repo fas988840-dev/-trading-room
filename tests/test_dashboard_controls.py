@@ -11,6 +11,7 @@ import urllib.request
 from unittest.mock import patch
 
 import dashboard as db
+import live_guard
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAKE_SECRET = "FAKE_TEST_SECRET_NOT_A_KEY"
@@ -33,6 +34,9 @@ class DashboardControlTests(unittest.TestCase):
             p = patch.object(db, name, os.path.join(tmp.name, name))
             p.start()
             self.addCleanup(p.stop)
+        p = patch.object(live_guard, "LOCK_FILE", os.path.join(tmp.name, "lock"))
+        p.start()
+        self.addCleanup(p.stop)
         p = patch.object(db, "_LIVE_PROC", None)
         p.start()
         self.addCleanup(p.stop)

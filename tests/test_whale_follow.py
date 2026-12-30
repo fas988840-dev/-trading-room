@@ -97,6 +97,26 @@ class FollowTests(unittest.TestCase):
         self.scan({"getSignaturesForAddress": [], "getTransaction": None})
         self.assertEqual(len(self.rows()), 2)
 
+    def test_cursor_starts_from_latest_logged_trade(self):
+        self.log(W1, "buy", "OLD")
+        self.log(W1, "sell", "LATEST")
+        self.scan({"getSignaturesForAddress": [], "getTransaction": None})
+        state = wf.load_state()
+        self.assertEqual(state["wallets"][W1], "LATEST")
+        self.assertEqual(state["followed"][W1]["signature"], "OLD")
+        state["wallets"][W1] = "NEWER"          # مؤشر محفوظ لا يُعاد إلى الوراء
+        state["followed"].clear()
+        wf.seed_followed(state)
+        self.assertEqual(state["wallets"][W1], "NEWER")
+
+    def test_one_transaction_can_hold_trades_of_two_wallets(self):
+        self.log(W1, "buy", "SIG1")
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(2):
+                wf.report_event({"action": "sell", "mint": JUP, "amount": 1, "value": 2000, "currency": "USD"},
+                                W2, W2, "SIG1", 1, {JUP: "JUP"}, print)
+        self.assertEqual([r["wallet"] for r in self.rows()], [W1, W2])
+
     def test_same_signature_is_not_logged_twice(self):
         self.log(W1, "buy", "SIG1")
         with contextlib.redirect_stdout(io.StringIO()):

@@ -917,9 +917,9 @@ class ChiefOrchestrator:
             action, reason = "IGNORE", "فيتو - " + vetoes[0].reasons[0]
         elif self.cfg.trend_rule:
             if trend_ok is True:
-                action, reason = "ENTER", "اتجاه صاعد: آخر إغلاق ساعة فوق متوسط 720 ساعة وبدون فيتو"
+                action, reason = "ENTER", f"اتجاه صاعد: آخر إغلاق ساعة فوق متوسط {self.cfg.trend_window_hours} ساعة وبدون فيتو"
             elif trend_ok is False:
-                action, reason = "IGNORE", "الاتجاه غير صاعد: آخر إغلاق ساعة ليس فوق متوسط 720 ساعة"
+                action, reason = "IGNORE", f"الاتجاه غير صاعد: آخر إغلاق ساعة ليس فوق متوسط {self.cfg.trend_window_hours} ساعة"
             else:
                 action, reason = "IGNORE", "بيانات الاتجاه غير متاحة: لا دخول جديد"
         elif weighted >= self.cfg.entry_threshold:
@@ -1297,6 +1297,8 @@ def run_live_scan(mints: List[str]) -> None:
     """يقيّم عملات حقيقية بالبيانات الحية. يبقى paper_mode ولا يُرسل أي أمر."""
     cfg = TradingConfig()
     cfg.paper_mode = True  # مفروض دائماً هنا
+    import live_feed           # هنا لا أعلى الملف: live_feed يستورد هذا الملف
+    symbols = {mint: symbol for symbol, mint, _ in live_feed.WATCHLIST}
     room = ChiefOrchestrator(cfg, Notifier())
     print_portfolio("قبل الفحص", room.portfolio, cfg)
     for mint in mints:
@@ -1306,7 +1308,8 @@ def run_live_scan(mints: List[str]) -> None:
         print(f"\n### {opp.symbol} | سيولة ${opp.liquidity_usd:,.0f} | سعر {opp.price:.8f} | "
               f"top10 {opp.top10_pct if opp.top10_pct is not None else '؟'}% | "
               f"انزلاق {opp.sell_slippage_pct if opp.sell_slippage_pct is not None else '؟'}%")
-        room.evaluate(opp)
+        # بيانات الاتجاه متاحة لعملات WATCHLIST فقط؛ غيرها يُرفض بسبب «غير متاحة»
+        room.evaluate(opp, trend_ok=live_feed.trend_ok(symbols.get(mint, ""), cfg) if cfg.trend_rule else None)
     print_portfolio("بعد الفحص", room.portfolio, cfg)
 
 
@@ -1320,6 +1323,7 @@ if __name__ == "__main__":
         run_live_scan(sys.argv[2:])   # python trading_room.py --live MINT1 MINT2
         sys.exit(0)
     cfg = TradingConfig()
+    cfg.trend_rule = False       # العرض بعملات وهمية بلا بيانات اتجاه: يشرح الدرجات والوقف المتحرك فقط
     notifier = Notifier()
     room = ChiefOrchestrator(cfg, notifier)
 

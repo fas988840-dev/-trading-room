@@ -261,6 +261,8 @@ class PendingBuyTests(unittest.TestCase):
              patch.object(le, "LiveSwapper", return_value=sw), \
              patch.object(run_live, "_balance_sol", return_value=1.98), \
              patch.object(run_live.live_feed, "scan_once", side_effect=scan), \
+             patch.object(run_live.live_feed, "use_live_logs"), \
+             patch.object(run_live.live_guard, "LOCK_FILE", le.STOP_FILE + ".lock"), \
              patch.object(le, "_rpc", return_value={"value": [None]}), \
              patch.object(tr, "emergency_stop_active", side_effect=lambda: os.path.exists(le.STOP_FILE)), \
              patch.object(run_live.time, "sleep", side_effect=sleep), \

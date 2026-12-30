@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import live_executor as le
 import live_feed
+import live_guard
 import run_live
 import solana_signer as ss
 import trading_room as tr
@@ -198,6 +199,7 @@ class RunLiveStartupTests(unittest.TestCase):
              patch.object(le, "LiveSwapper", return_value=swapper), \
              patch.object(run_live, "_balance_sol", return_value=balance), \
              patch.object(live_feed, "scan_once", side_effect=lambda room: scans.append(room)), \
+             patch.object(live_guard, "LOCK_FILE", stop + ".lock"), patch.object(live_feed, "use_live_logs"), \
              patch.object(tr, "emergency_stop_active", side_effect=lambda: os.path.exists(stop)), \
              contextlib.redirect_stdout(out):
             code = run_live.main(["--i-understand"])

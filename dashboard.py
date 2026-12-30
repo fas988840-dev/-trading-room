@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from typing import Dict, List, Optional
 
+import live_guard
 import live_feed          # أولاً: يقرأ keys.txt ويضبط SOLANA_RPC_URL
 import trading_room as tr
 import whale_feed
@@ -225,16 +226,33 @@ def score_card(symbol: str, decision: dict, agents: Optional[dict], cfg: tr.Trad
                      f'<small>{ltr(f"{cfg.weights[key] * 100:.0f}%")}</small></span><div class="track">'
                      f'<i style="width:{max(0.0, min(100.0, value)):.0f}%"></i></div><b>{value:.0f}</b></div>')
         bars = f'<p class="sub">درجة كل وكيل من 100، وبجانبه وزنه:</p>{bars}'
+    # مع قاعدة الاتجاه لا حد للدرجة: القرار من الاتجاه والفيتو
+    needed = " · للعرض، القرار بقاعدة الاتجاه" if cfg.trend_rule else f" · المطلوب {cfg.entry_threshold:.0f}"
+    mark = "" if cfg.trend_rule else f'<em style="right:{cfg.entry_threshold:.0f}%"></em>'
     return (f'<section class="card"><h2>آخر قرار: {escape(symbol)}</h2>'
             f'<p class="sub">{action_text(decision.get("action", ""))} · {clock(decision["when"])}</p>'
-            f'<div class="score"><b>{score:.1f}</b> من 100 · المطلوب {cfg.entry_threshold:.0f}</div>'
+            f'<div class="score"><b>{score:.1f}</b> من 100 {needed}</div>'
             f'<div class="track big"><i style="width:{max(0.0, min(100.0, score)):.1f}%"></i>'
-            f'<em style="right:{cfg.entry_threshold:.0f}%"></em></div>'
+            f'{mark}</div>'
             f'<p>{escape(decision.get("reason", ""))}</p>{bars}</section>')
 
 
-def action_text(action: str) -> str:
-    return "✓ دخول (محاكاة)" if action == "ENTER" else "✕ تجاهل" if action == "IGNORE" else escape(action)
+def live_activity() -> str:
+    """قرارات وصفقات run_live.py، منفصلة عن المحاكاة. فارغة إن لم يعمل قط."""
+    decisions, closed = read_csv(live_feed.LIVE_DECISION_LOG), read_csv(live_feed.LIVE_CLOSED_LOG)
+    if not decisions and not closed:
+        return ""
+    rows = [[clock(r["when"]), escape(r.get("symbol") or ""), action_text(r.get("action") or "", "حقيقي"),
+             ltr(price_text(number(r.get("price")))), escape(r.get("reason") or "")] for r in reversed(decisions[-10:])]
+    done = [[clock(r["when"]), escape(r.get("symbol") or ""), ltr(f'{number(r.get("pnl_pct")) or 0:+.2f}%'),
+             ltr(f'{number(r.get("pnl_sol")) or 0:+.5f}'), escape(r.get("reason") or "")] for r in reversed(closed[-10:])]
+    return ('<section class="card warn wide"><h2>سجل التداول الحقيقي (أموال حقيقية)</h2>'
+            + table(["الوقت", "العملة", "القرار", "السعر", "السبب"], rows, "لا قرارات حقيقية.")
+            + table(["الوقت", "العملة", "النسبة", "SOL", "السبب"], done, "لا صفقات حقيقية مغلقة.") + "</section>")
+
+
+def action_text(action: str, mode: str = "محاكاة") -> str:
+    return f"✓ دخول ({mode})" if action == "ENTER" else "✕ تجاهل" if action == "IGNORE" else escape(action)
 
 
 def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] = None, refresh: bool = False,
@@ -339,7 +357,7 @@ def build(room: Optional[tr.ChiefOrchestrator] = None, now: Optional[datetime] =
     return PAGE.format(
         refresh='<meta http-equiv="refresh" content="60">' if refresh else "",
         status=status + (" · ⛔ STOP.txt مفعّل" if stop else ""),
-        controls=controls_section(interactive), rules=rules_section(),
+        controls=controls_section(interactive), live=live_activity(), rules=rules_section(),
         updated=clock(now), last=clock(last) if last else "—", tiles=tiles, charts=charts, scores=scores,
         followed=followed_html,
         whales=table(["الوقت", "النوع", "العملة", "الكمية", "القيمة", "المحفظة", "المعاملة"], whale_rows,
@@ -379,10 +397,10 @@ button{{font:inherit;padding:8px 14px;margin:4px 0;border-radius:8px;border:1px 
 th,td{{text-align:start;padding:7px 10px;border-bottom:1px solid var(--line);white-space:nowrap}}th{{color:var(--ink2);font-weight:500;font-size:13px}}td:last-child{{white-space:normal;min-width:90px}}.wide td:last-child{{min-width:210px}}tr:last-child td{{border:0}}a{{color:var(--series)}}bdi{{white-space:nowrap}}
 @media(max-width:560px){{.tick{{font-size:19px}}.value{{font-size:21px}}}}
 </style></head><body><main>
-<header><h1>لوحة المتابعة</h1><span class="badge">محاكاة ومراقبة فقط · لا أوامر حقيقية</span>
+<header><h1>لوحة المتابعة</h1><span class="badge">أرقام اللوحة محاكاة · التداول الحقيقي عملية منفصلة</span>
 <div class="meta">{status} · آخر فحص {last} · بُنيت الصفحة {updated}</div></header>
-{controls}{rules}
-<div class="card warn">القواعد الحالية خسرت في الاختبار التاريخي على سنتين (SOL وJUP) وكانت أسوأ من الاحتفاظ بالعملة. قرارات هذه اللوحة للتعلّم، وليست توصية شراء.</div>
+{controls}{live}{rules}
+<div class="card warn">قاعدة الاتجاه الحالية خسرت في الاختبار التاريخي على سنتين حتى 2026-12-30: SOL <bdi dir="ltr">-48%</bdi> وJUP <bdi dir="ltr">-79%</bdi>. قرارات هذه اللوحة للتعلّم، وليست توصية شراء.</div>
 <div class="tiles">{tiles}</div><div class="two">{charts}</div><div class="two">{scores}</div>
 <section class="card"><h2>صفقات الحيتان</h2><p class="sub">للعرض فقط ولا تدخل في القرار. قد تكون المحفظة بوتاً أو منصة.</p>{whales}</section>
 <section class="card"><h2>متابعة محافظ الحيتان</h2><p class="sub">للعرض فقط ولا تدخل في القرار. عناوين عامة فقط؛ قد تكون المحفظة بوتاً أو منصة.</p>{followed}</section>
@@ -420,6 +438,8 @@ LIVE_PID_FILE = os.path.join(live_feed.HERE, "live_runner.pid")       # رقم �
 LIVE_LOG_FILE = os.path.join(live_feed.HERE, "live_runner.log")       # مخرجات run_live.py (لا تطبع المفتاح)
 LIVE_NOTICE_FILE = os.path.join(live_feed.HERE, "live_control_notice.txt")  # آخر رسالة من أزرار اللوحة
 LIVE_CONFIRM_VALUE = "I_ACCEPT_REAL_LOSSES"
+REVIEW_STOP_TEXT = ("STOP.txt ليس من زر الإلغاء، وقد يكون إيقاف حماية بعد معاملة غير محسومة. "
+                    "راجع المحفظة وسبب الإيقاف، ثم احذف الملف بنفسك.")
 _LIVE_LOCK = threading.Lock()
 _LIVE_PROC: Optional[subprocess.Popen] = None
 
@@ -436,8 +456,7 @@ def record_start_intent() -> None:
 
 def create_stop_file() -> None:
     """ينشئ STOP.txt: يمنع الدخول الجديد فقط، ولا يبيع المراكز المفتوحة."""
-    with open(stop_path(), "a", encoding="utf-8"):
-        pass
+    live_guard.user_stop(stop_path())
 
 
 def live_secret_available() -> bool:
@@ -445,29 +464,17 @@ def live_secret_available() -> bool:
     return bool((os.environ.get("SOLANA_SECRET_KEY") or "").strip())
 
 
-def _pid_is_live_runner(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        with open(f"/proc/{pid}/cmdline", "rb") as fh:
-            cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace")
-    except (OSError, ValueError):
-        return False
-    return "run_live.py" in cmd
-
-
 def live_runner_pid() -> Optional[int]:
-    """رقم عملية التداول الحقيقي التي شغّلتها اللوحة إن كانت ما زالت تعمل، وإلا None."""
+    """None إن لم تعمل نسخة حية. وإلا رقمها، أو 0 إن كان الرقم غير معروف."""
     global _LIVE_PROC
     if _LIVE_PROC is not None:
         if _LIVE_PROC.poll() is None:
             return _LIVE_PROC.pid
         _LIVE_PROC = None
-    try:
-        with open(LIVE_PID_FILE, encoding="utf-8") as fh:
-            pid = int(fh.read().strip())
-    except (OSError, ValueError):
+    # القفل يحجزه run_live.py نفسه، فيُكتشف على أي نظام وحتى لو شُغّل من الطرفية.
+    if not live_guard.lock_held():
         return None
-    return pid if _pid_is_live_runner(pid) else None
+    return live_guard.lock_owner()
 
 
 def _write_notice(text: str) -> None:
@@ -493,15 +500,19 @@ def start_live_trading() -> str:
                       "لم يبدأ التداول الحقيقي. لا تكتب المفتاح في هذه الصفحة أو في أي محادثة.")
             _write_notice(notice)
             return notice
+        had_stop = os.path.exists(stop_path())
         pid = live_runner_pid()
         if pid is not None:
-            if os.path.exists(stop_path()):
-                os.remove(stop_path())
+            if not live_guard.clear_user_stop(stop_path()):
+                notice = "عملية التداول الحقيقي تعمل، لكن الدخول الجديد يبقى ممنوعاً. " + REVIEW_STOP_TEXT
+            elif had_stop:
                 notice = f"عملية التداول الحقيقي تعمل (رقم {pid}). أُزيل STOP.txt فعاد الدخول الجديد مسموحاً."
             else:
                 notice = f"التداول الحقيقي يعمل بالفعل (رقم {pid}). لم تُشغَّل نسخة ثانية."
             _write_notice(notice)
             return notice
+        # يُزال إيقاف المستخدم قبل التشغيل لا بعده، فأي إلغاء أثناء الانتظار يبقى سارياً.
+        allowed = live_guard.clear_user_stop(stop_path())
         env = dict(os.environ)
         # ضغط زر التشغيل في اللوحة هو تأكيد المستخدم؛ يُمرَّر للعملية الابنة فقط ولا يُكتب على القرص.
         env["TRADING_ROOM_LIVE"] = LIVE_CONFIRM_VALUE
@@ -518,15 +529,19 @@ def start_live_trading() -> str:
             fh.write(f"{proc.pid}\n")
         time.sleep(1.0)
         if proc.poll() is not None:
+            if had_stop:
+                create_stop_file()           # لم يبدأ شيء: نعيد الإيقاف كما كان
             notice = (f"انتهت عملية التداول الحقيقي فور تشغيلها برمز {proc.returncode}. "
                       "راجع live_runner.log. لم يبدأ التداول.")
             _write_notice(notice)
             return notice
-        cleared = ""
-        if os.path.exists(stop_path()):
-            os.remove(stop_path())
-            cleared = " وأُزيل STOP.txt ليُسمح بالدخول الجديد."
-        notice = f"شُغّلت عملية التداول الحقيقي (رقم {proc.pid}).{cleared}"
+        if not allowed:
+            detail = " لمراقبة وقف المراكز فقط. " + REVIEW_STOP_TEXT
+        elif os.path.exists(stop_path()):
+            detail = "، لكن الدخول الجديد أُلغي أثناء البدء."
+        else:
+            detail = " وأُزيل STOP.txt ليُسمح بالدخول الجديد." if had_stop else "."
+        notice = f"شُغّلت عملية التداول الحقيقي (رقم {proc.pid}){detail}"
         _write_notice(notice)
         return notice
 
@@ -576,18 +591,22 @@ def controls_section(interactive: bool) -> str:
     else:
         buttons = ('<p class="sub">الأزرار تعمل فقط عند فتح اللوحة من '
                    '<bdi dir="ltr">http://127.0.0.1:8765</bdi> أثناء <bdi dir="ltr">python dashboard.py --loop 300</bdi>.</p>')
+    reason = live_guard.read_stop(stop_path())
+    review = ("" if reason in (None, live_guard.USER_STOP_MARK) else
+              f'<p><b>⛔ {escape(REVIEW_STOP_TEXT)}</b> السبب المسجل: '
+              f'{escape(tr.redact_secrets(reason)[:300]) or "لا يوجد"}</p>')
     notice_line = f'<p class="sub">آخر إجراء من اللوحة: {escape(notice)}</p>' if notice else ""
     titles = {"running": "التداول الحقيقي: يعمل", "stopped": "التداول الحقيقي: متوقف",
               "blocked_no_key": "التداول الحقيقي: محظور، المفتاح غير موجود"}
     return (
         f'<section class="card warn"><h2>{titles[code]}</h2>'
         f'<p class="sub">الحالة: {escape(status)} · اللوحة نفسها تعمل بالمحاكاة دائماً، وهذا القسم يعرض حالة المشغّل الحقيقي ويتحكم به.</p>'
-        + buttons + notice_line +
+        + review + buttons + notice_line +
         '<p class="sub">زر التشغيل يشغّل <bdi dir="ltr">run_live.py</bdi> فقط إذا كان مفتاح المحفظة السري موجوداً مسبقاً '
         'في بيئة تشغيل اللوحة. إن لم يكن موجوداً يرفض الطلب ويعرض أن المفتاح غير موجود. '
         'الصفحة لا تطلب المفتاح ولا تقبله.</p>'
         '<p class="sub">زر الإلغاء ينشئ <bdi dir="ltr">STOP.txt</bdi> فيمنع الدخول الجديد فقط. لا يوقف عملية التداول، '
-        'فتستمر مراقبة وقف المراكز المفتوحة، ولا يبيع أي مركز. الضغط على التشغيل لاحقاً يزيل <bdi dir="ltr">STOP.txt</bdi>.</p>'
+        'فتستمر مراقبة وقف المراكز المفتوحة، ولا يبيع أي مركز. الضغط على التشغيل لاحقاً يزيل <bdi dir="ltr">STOP.txt</bdi> الذي أنشأه هذا الزر فقط.</p>'
         '<p class="sub">للتشغيل من الطرفية بدلاً من اللوحة:</p>'
         f'<pre dir="ltr" style="white-space:pre-wrap">{escape(LIVE_COMMAND)}</pre>'
         f'<p class="sub">في الطرفية تُكتب عبارة التأكيد <bdi dir="ltr">{escape("I_ACCEPT_REAL_LOSSES")}</bdi> ويُدخل المفتاح السري '
@@ -601,19 +620,28 @@ def rules_section() -> str:
     cfg = tr.TradingConfig()
     agents = "، ".join(f"{escape(AGENT_NAMES[k])} {ltr(f'{cfg.weights[k] * 100:.0f}%')}" for k, _ in
                        [(k, None) for k in AGENT_NAMES])
+    if cfg.trend_rule:
+        window = ltr(cfg.trend_window_hours)
+        trailing = (f'<p class="sub">الدخول إذا كان آخر إغلاق ساعة فوق متوسط {window} ساعة ولم يعترض أي وكيل (فيتو). '
+                    f'الخروج إذا نزل الإغلاق تحته.</p>'
+                    '<p class="sub">لا تأمين ولا وقف متحرك مع هذه القاعدة.</p>')
+        role = "، وأي وكيل يستطيع منع الدخول. الدرجة نفسها لا تقرر الدخول"
+    else:
+        trailing = (f'<p class="sub">عند ربح {ltr(f"{cfg.breakeven_trigger_pct * 100:.0f}%")} ينتقل الوقف إلى سعر الدخول (تأمين).</p>'
+                    f'<p class="sub">بعد التأمين يتبع الوقف أعلى قمة بمسافة {ltr(f"{cfg.trail_pct * 100:.0f}%")} ولا ينزل أبداً.</p>')
+        role = f'، والدخول يحتاج {ltr(f"{cfg.entry_threshold:.0f}")} من 100'
     return (
         '<div class="two"><section class="card"><h2>الرافعة المالية</h2>'
         f'<p class="sub">سقف الأصول الرئيسية {ltr(f"{cfg.max_leverage_main:.1f}x")}، '
         f'وعملات الميم {ltr(f"{cfg.max_leverage_meme:.1f}x")} (ممنوعة). '
         f'عند رافعة أكبر من 1x يُخفَّض حجم الصفقة {ltr(f"{cfg.leverage_size_haircut * 100:.0f}%")}.</p>'
         '<p class="sub">التنفيذ الحقيقي spot فقط: يرفض أي رافعة أكبر من 1x، ولا توجد منصة عقود دائمة أو رافعة حقيقية موصولة.</p></section>'
-        '<section class="card"><h2>الوقف المتحرك</h2>'
+        '<section class="card"><h2>الدخول والخروج</h2>'
         f'<p class="sub">وقف خسارة أولي {ltr(f"{cfg.initial_stop_pct * 100:.0f}%")} تحت سعر الدخول.</p>'
-        f'<p class="sub">عند ربح {ltr(f"{cfg.breakeven_trigger_pct * 100:.0f}%")} ينتقل الوقف إلى سعر الدخول (تأمين).</p>'
-        f'<p class="sub">بعد التأمين يتبع الوقف أعلى قمة بمسافة {ltr(f"{cfg.trail_pct * 100:.0f}%")} ولا ينزل أبداً.</p>'
+        + trailing +
         '<p class="sub">يُفحص الوقف مرة كل دورة، ويتوقف إذا أُغلق البرنامج.</p></section></div>'
         '<section class="card"><h2>وكلاء التداول</h2>'
-        f'<p class="sub">سبعة وكلاء يعطون درجات مرجّحة، والدخول يحتاج {ltr(f"{cfg.entry_threshold:.0f}")} من 100: {agents}.</p>'
+        f'<p class="sub">سبعة وكلاء يعطون درجات مرجّحة{role}: {agents}.</p>'
         '<p class="sub">وكيل الحيتان وزنه موجود، لكن أحداث الحيتان للعرض فقط وغير موصولة بالقرار، فدرجته ثابتة 40 حالياً.</p></section>')
 
 
@@ -621,10 +649,14 @@ def rules_section() -> str:
 # التشغيل
 # ============================================================
 
+_PAGE_LOCK = threading.Lock()
+
+
 def write_page(page: str) -> None:
-    with open(OUT_FILE + ".tmp", "w", encoding="utf-8") as fh:
-        fh.write(page)
-    os.replace(OUT_FILE + ".tmp", OUT_FILE)
+    with _PAGE_LOCK:                 # الأزرار والحلقة يكتبان من خيطين مختلفين
+        with open(OUT_FILE + ".tmp", "w", encoding="utf-8") as fh:
+            fh.write(page)
+        os.replace(OUT_FILE + ".tmp", OUT_FILE)
 
 
 def _local_request(handler: http.server.BaseHTTPRequestHandler) -> bool:
@@ -650,6 +682,9 @@ def start_server(state: dict, port: int = PORT) -> Optional[http.server.Threadin
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            # منع وضع اللوحة داخل صفحة أخرى تخدع المستخدم ليضغط أزرارها
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.end_headers()
             if body:
                 self.wfile.write(body)
