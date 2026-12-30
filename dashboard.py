@@ -88,7 +88,7 @@ def pick_display_price(pairs: List[dict], mint: str) -> Optional[float]:
     None إن لم يوجد مجمّع مناسب: فراغ في الرسم أصدق من سعر قديم.
     """
     best = None
-    for pair in pairs:
+    for pair in tr.consistent_price_pairs(pairs, mint):
         if pair.get("chainId") != "solana" or (pair.get("baseToken") or {}).get("address") != mint:
             continue
         price = number(pair.get("priceUsd"))
@@ -146,6 +146,34 @@ def price_chart(symbol: str, rows: List[dict]) -> str:
     """خط سعر واحد لكل عملة (لا محوران في رسم واحد)."""
     points = [(r["when"].timestamp(), number(r.get("price"))) for r in rows if r.get("symbol") == symbol]
     points = [p for p in points if p[1] is not None and p[1] > 0]
+    # إخفاء القفزات الشاذة من رسم SOL وJUP فقط؛ يبقى السجل الأصلي محفوظاً.
+    excluded_times = set()
+    if symbol in ("SOL", "JUP") and len(points) >= 5:
+        kept = []
+        pending = []
+        initial = statistics.median(v for _, v in points[:5])
+
+        def differs(value, center):
+            return value > center * 10 or value < center / 10
+
+        for point in points:
+            center = statistics.median(v for _, v in kept[-5:]) if kept else initial
+            if differs(point[1], center):
+                if pending and differs(point[1], statistics.median(v for _, v in pending)):
+                    excluded_times.update(t for t, _ in pending)
+                    pending = []
+                pending.append(point)
+                # خمس قراءات متتالية متوافقة قد تعني تغيّر المستوى فعلاً.
+                if len(pending) >= 5:
+                    kept.extend(pending)
+                    pending = []
+            else:
+                excluded_times.update(t for t, _ in pending)
+                pending = []
+                kept.append(point)
+        excluded_times.update(t for t, _ in pending)
+        points = kept
+    excluded = len(excluded_times)
     title = f'<h2>{escape(symbol)}</h2>'
     if len(points) < 2:
         return f'<section class="card">{title}<p class="empty">يظهر الرسم بعد فحصين ناجحين.</p></section>'
@@ -160,8 +188,9 @@ def price_chart(symbol: str, rows: List[dict]) -> str:
     xy = [(6 + (t - t0) / ((t1 - t0) or 1) * 520, bottom - (p - low) / (high - low) * (bottom - top))
           for t, p in points]
     gap = max(900.0, 3 * statistics.median(b[0] - a[0] for a, b in zip(points, points[1:])))
-    path = " ".join(f"{'M' if i == 0 or points[i][0] - points[i - 1][0] > gap else 'L'}{x:.1f} {y:.1f}"
-                    for i, (x, y) in enumerate(xy))          # الانقطاع يظهر فراغاً لا خطاً وهمياً
+    path = " ".join(
+        f"{'M' if i == 0 or points[i][0] - points[i - 1][0] > gap or any(points[i - 1][0] < t < points[i][0] for t in excluded_times) else 'L'}{x:.1f} {y:.1f}"
+        for i, (x, y) in enumerate(xy))          # الانقطاع يظهر فراغاً لا خطاً وهمياً
     grid = ""
     for k in range(3):
         value = low + (high - low) * (0.1 + 0.4 * k)
@@ -172,8 +201,10 @@ def price_chart(symbol: str, rows: List[dict]) -> str:
                     for (x, y), (t, p) in zip(xy, points))
     change = (points[-1][1] / points[0][1] - 1) * 100
     start, end = (ltr(datetime.fromtimestamp(t).strftime("%m-%d %H:%M")) for t in (t0, t1))
+    note = (f'<p class="sub">أُخفيت من الرسم قراءات شاذة عددها {excluded}، آخر سعر معروض هو من '
+            f'{ltr(datetime.fromtimestamp(t1).strftime("%m-%d %H:%M"))}.</p>') if excluded else ""
     return (f'<section class="card">{title}<p class="sub">{ltr(price_text(points[-1][1]))} · '
-            f'{ltr(f"{change:+.2f}%")} منذ بداية الرسم</p>'
+            f'{ltr(f"{change:+.2f}%")} منذ بداية الرسم</p>{note}'
             f'<div class="plot" dir="ltr"><svg viewBox="0 0 {width} {height}" role="img" tabindex="0" '
             f'data-points="{escape(data)}" aria-label="سعر {escape(symbol)}: {escape(price_text(points[-1][1]))}">'
             f'{grid}<path class="line" d="{path}"/><line class="cross" y1="{top}" y2="{bottom}" x1="0" x2="0"/>'
