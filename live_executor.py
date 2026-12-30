@@ -171,12 +171,26 @@ class LiveSwapper:
         self.clear_pending_buy(mint)
         return None
 
+    def _halt_if_needed(self, why: str) -> None:
+        if not os.path.exists(STOP_FILE):
+            self._halt(why)
+
+    def check_pending_buy_wallets(self) -> None:
+        """لا تُحسم عمليات شراء معلّقة إلا بالمحفظة التي أرسلتها."""
+        for mint, pending in self._pending_buys.items():
+            if pending.get("wallet") != self.address:
+                msg = (f"شراء معلّق لـ {mint} يخص محفظة أخرى أو محفظة غير محفوظة. "
+                       "لن يُحسم بهذه المحفظة؛ راجع live_pending_buys.json يدوياً.")
+                self._halt(msg)
+                raise RuntimeError(msg)
+
     def settle_pending_buys(self) -> list:
         """عند البدء: يعيد عمليات الشراء التي وصلت ولم يُحفظ مركزها، ويمنع الدخول إن بقي شراء غير محسوم.
 
         كل عنصر: (mint, الحالة, fill أو None, بيانات الشراء).
         الحالة: landed أو failed أو unresolved.
         """
+        self.check_pending_buy_wallets()
         results = []
         for mint, pending in list(self._pending_buys.items()):
             balance = self.token_balance(mint)
@@ -319,12 +333,18 @@ class LiveSwapper:
         self.assert_allowed(stop_active, size_sol)
         if mint == WSOL_MINT:
             raise LiveTradingBlocked("لا يمكن شراء SOL بـ SOL.")
+        self.check_pending_buy_wallets()
         tok_before, sol_before = self.token_balance(mint), self.sol_balance()
         earlier = self._resolve_pending_buy(mint, tok_before)
         if earlier is not None:
             return earlier
+        if self._pending_buys:
+            if not os.path.exists(STOP_FILE):
+                self._halt("يوجد شراء سابق غير محسوم؛ الدخول الجديد متوقف.")
+            raise LiveTradingBlocked("يوجد شراء سابق غير محسوم؛ لن يُرسل أي شراء جديد حتى تُستعاد حالته.")
         meta = dict(self._buy_meta or {})
         pending = {
+            "wallet": self.address,
             "balance": tok_before, "sol_before": sol_before, "size_sol": size_sol,
             "signature": None, "sent_at": time.time(),
             "symbol": meta.get("symbol", ""), "entry": meta.get("entry"),
@@ -341,24 +361,33 @@ class LiveSwapper:
                 self.clear_pending_buy(mint)   # لم يصل الإرسال، فلا شيء معلّق
             else:
                 pending["sent_at"] = self._sent_at
+                self._halt_if_needed(f"تعذر التأكد من إرسال شراء لـ {mint}.")
                 self._save_pending_buys()
             raise
-        pending["sent_at"] = self._sent_at or time.time()
-        self._save_pending_buys()
-        if not self._confirm(sig):
-            # لا نعرف مصير المعاملة: نراجع رصيد المحفظة قبل أن ننسى العملية
-            bal = self._wait_balance(mint, lambda b: b > tok_before)
-            if bal is None:
-                self._halt(f"معاملة شراء غير محسومة: {sig}")
-                raise RuntimeError(
-                    f"انتهت مهلة تأكيد الشراء {sig} ولم تظهر العملة في المحفظة. "
-                    "أُوقف الدخول الجديد (STOP.txt)؛ تحقق من المعاملة يدوياً.")
-        tok_after = self.token_balance(mint)
-        got = tok_after - tok_before
-        if got <= 0:
-            raise RuntimeError(f"لم تصل أي كمية بعد الشراء {sig}؛ تحقق يدوياً.")
-        spent = max(0, sol_before - self.sol_balance())
-        return FillResult(sig, int(size_sol * LAMPORTS_PER_SOL), got, spent)
+        halted = False
+        try:
+            pending["sent_at"] = self._sent_at or time.time()
+            self._save_pending_buys()
+            if not self._confirm(sig):
+                # لا نعرف مصير المعاملة: نراجع رصيد المحفظة قبل أن ننسى العملية
+                bal = self._wait_balance(mint, lambda b: b > tok_before)
+                if bal is None:
+                    self._halt(f"معاملة شراء غير محسومة: {sig}")
+                    halted = True
+                    raise RuntimeError(
+                        f"انتهت مهلة تأكيد الشراء {sig} ولم تظهر العملة في المحفظة. "
+                        "أُوقف الدخول الجديد (STOP.txt)؛ تحقق من المعاملة يدوياً.")
+            tok_after = self.token_balance(mint)
+            got = tok_after - tok_before
+            if got <= 0:
+                raise RuntimeError(f"لم تصل أي كمية بعد الشراء {sig}؛ تحقق يدوياً.")
+            spent = max(0, sol_before - self.sol_balance())
+            return FillResult(sig, int(size_sol * LAMPORTS_PER_SOL), got, spent)
+        except Exception as exc:
+            # بعد الإرسال لا يُرسل شراء آخر حتى لو كانت العملة مختلفة.
+            if not halted:
+                self._halt_if_needed(f"شراء حقيقي غير محسوم لـ {mint}: {type(exc).__name__}")
+            raise
 
     def sell(self, mint: str, token_amount: int = 0, stop_active: bool = False) -> FillResult:
         # البيع مسموح مع STOP.txt (الخروج لا يزيد المخاطرة)، لكن تبقى بوابات paper/env.

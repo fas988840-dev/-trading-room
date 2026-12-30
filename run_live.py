@@ -39,6 +39,11 @@ def _balance_sol(swapper) -> float:
     return res["result"]["value"] / live_executor.LAMPORTS_PER_SOL
 
 
+def _has_pending_buys(swapper) -> bool:
+    pending = getattr(swapper, "_pending_buys", None)
+    return isinstance(pending, dict) and bool(pending)
+
+
 def _sync_cash(room, swapper) -> None:
     """يصحّح الرصيد النقدي من الشبكة (الانزلاق والرسوم الفعلية) قبل كل دورة.
 
@@ -122,15 +127,30 @@ def main(argv: List[str]) -> int:
     interval = 300
     if "--loop" in argv:
         interval = max(60, int(argv[argv.index("--loop") + 1]))
+    first_cycle = True
+    recovery_error = None
     while True:
+        # الشراء الذي يتأخر وصوله يُستعاد أثناء التشغيل، قبل مراقبة المراكز.
+        if not first_cycle and _has_pending_buys(swapper):
+            try:
+                room.executor.adopt_pending_buys(swapper)
+                recovery_error = None
+            except Exception as exc:  # noqa: BLE001 - تبقى مراقبة المراكز المفتوحة
+                swapper._halt_if_needed("تعذر حسم شراء معلّق أثناء التشغيل.")
+                error = f"{type(exc).__name__}: {tr.redact_secrets(str(exc))}"
+                if error != recovery_error:
+                    notifier.send(f"[خطأ استعادة شراء] {error}")
+                recovery_error = error
+        first_cycle = False
         try:
             _sync_cash(room, swapper)
             live_feed.scan_once(room)
         except Exception as exc:  # noqa: BLE001 - لا نُسقط الحلقة؛ المراكز المفتوحة تحتاج مراقبة
             notifier.send(f"[خطأ تنفيذ] {type(exc).__name__}: {exc}")
-        if "--loop" not in argv and not any(p.live for p in room.portfolio.positions.values()):
+        has_pending = _has_pending_buys(swapper)
+        if "--loop" not in argv and not has_pending and not any(p.live for p in room.portfolio.positions.values()):
             return 0   # دورة واحدة فقط إن لم يبقَ مركز حي؛ وإلا نستمر بمراقبة الوقف
-        if tr.emergency_stop_active() and not room.portfolio.positions:
+        if tr.emergency_stop_active() and not has_pending and not room.portfolio.positions:
             print("إيقاف طارئ ولا مراكز مفتوحة.")
             return 0
         time.sleep(interval)
