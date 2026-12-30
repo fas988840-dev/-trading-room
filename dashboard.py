@@ -3,7 +3,7 @@
 dashboard.py
 لوحة متابعة محلية: أسعار، قرارات المحاكاة وأسبابها، صفقات الحيتان.
 
-- عرض ومحاكاة فقط: لا مفتاح محفظة، لا إيداع، لا أوامر حقيقية (paper_mode مفروض).
+- عرض ومحاكاة فقط: لا مفتاح محفظة، لا إيداع (paper_mode مفروض). أزرار التشغيل والإلغاء تتحكم بعملية run_live.py المنفصلة.
 - صفحة واحدة محلية بلا موارد خارجية. لا تُرفع بياناتك إلى أي مكان.
 
 التشغيل:
@@ -19,6 +19,7 @@ import http.server
 import os
 import re
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -408,9 +409,20 @@ document.querySelectorAll('svg[data-points]').forEach(function(svg){{
 
 
 # ============================================================
-# تجهيز التداول الحقيقي: عرض وتحكم محلي فقط. لا يشغّل run_live.py ولا يرسل أوامر،
-# ولا يطلب مفتاح المحفظة ولا يقبله. اللوحة لا تستورد وحدات التوقيع.
+# تحكم التداول الحقيقي من اللوحة: تشغيل وإلغاء، محلي فقط.
+# زر التشغيل يشغّل run_live.py فقط إذا كان SOLANA_SECRET_KEY موجوداً مسبقاً في بيئة عملية اللوحة.
+# إن لم يكن موجوداً يُرفض الطلب وتُعرض رسالة أن المفتاح غير موجود، ولا تطلب الصفحة المفتاح ولا تقبله.
+# زر الإلغاء ينشئ STOP.txt: يمنع الدخول الجديد فقط، ولا يبيع المراكز، ولا يوقف العملية، فتبقى مراقبة الوقف تعمل.
+# اللوحة لا تستورد وحدات التوقيع؛ تشغّل run_live.py كعملية منفصلة.
 # ============================================================
+
+LIVE_PID_FILE = os.path.join(live_feed.HERE, "live_runner.pid")       # رقم عملية run_live.py التي شغّلتها اللوحة
+LIVE_LOG_FILE = os.path.join(live_feed.HERE, "live_runner.log")       # مخرجات run_live.py (لا تطبع المفتاح)
+LIVE_NOTICE_FILE = os.path.join(live_feed.HERE, "live_control_notice.txt")  # آخر رسالة من أزرار اللوحة
+LIVE_CONFIRM_VALUE = "I_ACCEPT_REAL_LOSSES"
+_LIVE_LOCK = threading.Lock()
+_LIVE_PROC: Optional[subprocess.Popen] = None
+
 
 def stop_path() -> str:
     return STOP_FILE
@@ -428,34 +440,158 @@ def create_stop_file() -> None:
         pass
 
 
-def controls_section(interactive: bool) -> str:
-    cfg = tr.TradingConfig()
+def live_secret_available() -> bool:
+    """هل مفتاح المحفظة موجود مسبقاً في بيئة عملية اللوحة؟ يفحص الوجود فقط ولا يعرض القيمة ولا يحفظها."""
+    return bool((os.environ.get("SOLANA_SECRET_KEY") or "").strip())
+
+
+def _pid_is_live_runner(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return False
+    return "run_live.py" in cmd
+
+
+def live_runner_pid() -> Optional[int]:
+    """رقم عملية التداول الحقيقي التي شغّلتها اللوحة إن كانت ما زالت تعمل، وإلا None."""
+    global _LIVE_PROC
+    if _LIVE_PROC is not None:
+        if _LIVE_PROC.poll() is None:
+            return _LIVE_PROC.pid
+        _LIVE_PROC = None
+    try:
+        with open(LIVE_PID_FILE, encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if _pid_is_live_runner(pid) else None
+
+
+def _write_notice(text: str) -> None:
+    with open(LIVE_NOTICE_FILE, "w", encoding="utf-8") as fh:
+        fh.write(live_feed.now_iso() + "\n" + text + "\n")
+
+
+def _read_notice() -> str:
+    try:
+        with open(LIVE_NOTICE_FILE, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return ""
+    return " ".join(line.strip() for line in lines[1:3])[:300]
+
+
+def start_live_trading() -> str:
+    """زر التشغيل: يشغّل run_live.py فقط إن كان المفتاح في بيئة اللوحة. لا يقرأ جسم الطلب ولا يطلب مفتاحاً."""
+    global _LIVE_PROC
+    with _LIVE_LOCK:
+        if not live_secret_available():
+            notice = ("رُفض التشغيل: مفتاح المحفظة السري غير موجود في بيئة تشغيل اللوحة. "
+                      "لم يبدأ التداول الحقيقي. لا تكتب المفتاح في هذه الصفحة أو في أي محادثة.")
+            _write_notice(notice)
+            return notice
+        pid = live_runner_pid()
+        if pid is not None:
+            if os.path.exists(stop_path()):
+                os.remove(stop_path())
+                notice = f"عملية التداول الحقيقي تعمل (رقم {pid}). أُزيل STOP.txt فعاد الدخول الجديد مسموحاً."
+            else:
+                notice = f"التداول الحقيقي يعمل بالفعل (رقم {pid}). لم تُشغَّل نسخة ثانية."
+            _write_notice(notice)
+            return notice
+        env = dict(os.environ)
+        # ضغط زر التشغيل في اللوحة هو تأكيد المستخدم؛ يُمرَّر للعملية الابنة فقط ولا يُكتب على القرص.
+        env["TRADING_ROOM_LIVE"] = LIVE_CONFIRM_VALUE
+        log = open(LIVE_LOG_FILE, "a", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(live_feed.HERE, "run_live.py"), "--i-understand", "--loop", "300"],
+                cwd=live_feed.HERE, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True)
+        finally:
+            log.close()
+        _LIVE_PROC = proc
+        with open(LIVE_PID_FILE, "w", encoding="utf-8") as fh:
+            fh.write(f"{proc.pid}\n")
+        time.sleep(1.0)
+        if proc.poll() is not None:
+            notice = (f"انتهت عملية التداول الحقيقي فور تشغيلها برمز {proc.returncode}. "
+                      "راجع live_runner.log. لم يبدأ التداول.")
+            _write_notice(notice)
+            return notice
+        cleared = ""
+        if os.path.exists(stop_path()):
+            os.remove(stop_path())
+            cleared = " وأُزيل STOP.txt ليُسمح بالدخول الجديد."
+        notice = f"شُغّلت عملية التداول الحقيقي (رقم {proc.pid}).{cleared}"
+        _write_notice(notice)
+        return notice
+
+
+def cancel_live_entries() -> str:
+    """زر الإلغاء: ينشئ STOP.txt فيمنع الدخول الجديد. لا يوقف العملية ولا يبيع أي مركز، فتبقى مراقبة الوقف."""
+    create_stop_file()
+    pid = live_runner_pid()
+    if pid is not None:
+        notice = (f"أُلغي الدخول الجديد (STOP.txt). عملية التداول الحقيقي ما زالت تعمل (رقم {pid}) "
+                  "وتواصل مراقبة وقف المراكز المفتوحة. لم يُبَع أي مركز.")
+    else:
+        notice = ("أُلغي الدخول الجديد (STOP.txt). لا توجد عملية تداول حقيقي شغّلتها اللوحة، "
+                  "لذلك لا توجد مراقبة وقف من اللوحة. لم يُبَع أي مركز.")
+    _write_notice(notice)
+    return notice
+
+
+def live_state() -> tuple:
+    """(الرمز، النص): blocked_no_key أو running أو stopped."""
+    pid = live_runner_pid()
     stopped = os.path.exists(stop_path())
-    intent = ""
-    if os.path.exists(INTENT_FILE):
-        with open(INTENT_FILE, encoding="utf-8", errors="replace") as fh:
-            intent = fh.readline().strip()[:40]
-    status = "⛔ STOP.txt موجود: الدخول الجديد ممنوع" if stopped else "STOP.txt غير موجود"
+    if pid is not None and not stopped:
+        return "running", f"يعمل: عملية التداول الحقيقي مشغّلة (رقم {pid})"
+    if pid is not None and stopped:
+        return "stopped", (f"متوقف: STOP.txt موجود والدخول الجديد ممنوع. العملية ما زالت تعمل (رقم {pid}) "
+                           "وتراقب وقف المراكز المفتوحة")
+    if not live_secret_available():
+        text = "محظور: مفتاح المحفظة السري غير موجود في بيئة تشغيل اللوحة، لذلك زر التشغيل سيرفض"
+        if stopped:
+            text += ". وSTOP.txt موجود أيضاً فيمنع الدخول الجديد"
+        return "blocked_no_key", text
+    if stopped:
+        return "stopped", "متوقف: STOP.txt موجود والدخول الجديد ممنوع، وعملية التداول الحقيقي غير مشغّلة"
+    return "stopped", "متوقف: عملية التداول الحقيقي غير مشغّلة"
+
+
+def controls_section(interactive: bool) -> str:
+    code, status = live_state()
+    notice = _read_notice()
     if interactive:
         buttons = (
-            '<form method="post" action="/control/prepare-start" style="display:inline">'
-            '<button type="submit">تجهيز تشغيل التداول الحقيقي</button></form> '
+            '<form method="post" action="/control/start-live" style="display:inline">'
+            '<button type="submit">تشغيل التداول الحقيقي</button></form> '
             '<form method="post" action="/control/stop" style="display:inline">'
-            '<button type="submit">إيقاف الدخول الجديد (STOP.txt)</button></form>')
+            '<button type="submit">إلغاء / إيقاف الدخول الجديد (STOP.txt)</button></form>')
     else:
         buttons = ('<p class="sub">الأزرار تعمل فقط عند فتح اللوحة من '
                    '<bdi dir="ltr">http://127.0.0.1:8765</bdi> أثناء <bdi dir="ltr">python dashboard.py --loop 300</bdi>.</p>')
-    intent_line = f'<p class="sub">آخر طلب تجهيز مسجّل: {escape(intent)} (UTC). لم يبدأ أي تداول.</p>' if intent else ""
+    notice_line = f'<p class="sub">آخر إجراء من اللوحة: {escape(notice)}</p>' if notice else ""
+    titles = {"running": "التداول الحقيقي: يعمل", "stopped": "التداول الحقيقي: متوقف",
+              "blocked_no_key": "التداول الحقيقي: محظور، المفتاح غير موجود"}
     return (
-        '<section class="card warn"><h2>التداول الحقيقي: مجهّز ولم يبدأ</h2>'
-        f'<p class="sub">الحالة: {escape(status)} · اللوحة نفسها تعمل بالمحاكاة دائماً.</p>'
-        + buttons + intent_line +
-        '<p class="sub">زر التجهيز يسجّل الطلب فقط: لا يشغّل <bdi dir="ltr">run_live.py</bdi> ولا يرسل أي أمر شراء أو بيع. '
-        'زر الإيقاف ينشئ <bdi dir="ltr">STOP.txt</bdi> فيمنع الدخول الجديد فقط، ولا يبيع المراكز المفتوحة.</p>'
-        '<p class="sub">التشغيل الحقيقي يبدأ فقط من جهازك في الطرفية:</p>'
+        f'<section class="card warn"><h2>{titles[code]}</h2>'
+        f'<p class="sub">الحالة: {escape(status)} · اللوحة نفسها تعمل بالمحاكاة دائماً، وهذا القسم يعرض حالة المشغّل الحقيقي ويتحكم به.</p>'
+        + buttons + notice_line +
+        '<p class="sub">زر التشغيل يشغّل <bdi dir="ltr">run_live.py</bdi> فقط إذا كان مفتاح المحفظة السري موجوداً مسبقاً '
+        'في بيئة تشغيل اللوحة. إن لم يكن موجوداً يرفض الطلب ويعرض أن المفتاح غير موجود. '
+        'الصفحة لا تطلب المفتاح ولا تقبله.</p>'
+        '<p class="sub">زر الإلغاء ينشئ <bdi dir="ltr">STOP.txt</bdi> فيمنع الدخول الجديد فقط. لا يوقف عملية التداول، '
+        'فتستمر مراقبة وقف المراكز المفتوحة، ولا يبيع أي مركز. الضغط على التشغيل لاحقاً يزيل <bdi dir="ltr">STOP.txt</bdi>.</p>'
+        '<p class="sub">للتشغيل من الطرفية بدلاً من اللوحة:</p>'
         f'<pre dir="ltr" style="white-space:pre-wrap">{escape(LIVE_COMMAND)}</pre>'
-        f'<p class="sub">ثم يكتب عبارة التأكيد <bdi dir="ltr">{escape("I_ACCEPT_REAL_LOSSES")}</bdi> ويُدخل المفتاح السري '
-        'في الطرفية بإدخال مخفي فقط. لا تكتب المفتاح السري في هذه الصفحة أو في أي محادثة.</p>'
+        f'<p class="sub">في الطرفية تُكتب عبارة التأكيد <bdi dir="ltr">{escape("I_ACCEPT_REAL_LOSSES")}</bdi> ويُدخل المفتاح السري '
+        'بإدخال مخفي فقط. لا تكتب المفتاح السري في هذه الصفحة أو في أي محادثة.</p>'
         '<p class="sub">تحذير: لم يُجرَّب الشراء والبيع الحقيقيان على الشبكة، وقد تخسر المبلغ كاملاً. '
         'القواعد الحالية خسرت في الاختبار التاريخي.</p></section>')
 
@@ -506,8 +642,8 @@ def _local_request(handler: http.server.BaseHTTPRequestHandler) -> bool:
 def start_server(state: dict, port: int = PORT) -> Optional[http.server.ThreadingHTTPServer]:
     """يقدّم الصفحة من الذاكرة فقط، لهذا الجهاز فقط. لا يقدّم أي ملف (keys.txt في المجلد نفسه).
 
-    POST المحلي الوحيد: /control/stop ينشئ STOP.txt، و/control/prepare-start يسجّل نية فقط.
-    لا يشغّل التداول الحقيقي ولا يقرأ أي مفتاح."""
+    POST المحلي: /control/stop ينشئ STOP.txt، و/control/start-live يشغّل run_live.py فقط إن كان
+    SOLANA_SECRET_KEY في بيئة اللوحة، و/control/prepare-start يسجّل نية فقط. لا يُقرأ جسم الطلب ولا أي مفتاح منه."""
     class Handler(http.server.BaseHTTPRequestHandler):
         def _send(self, code: int, body: bytes = b"", kind: str = "text/html; charset=utf-8"):
             self.send_response(code)
@@ -526,11 +662,14 @@ def start_server(state: dict, port: int = PORT) -> Optional[http.server.Threadin
 
         def do_POST(self):
             # لا يُقرأ جسم الطلب إطلاقاً، فلا يمكن إدخال مفتاح أو أي بيانات عبر الصفحة.
-            if not _local_request(self) or self.path not in ("/control/stop", "/control/prepare-start"):
+            if not _local_request(self) or self.path not in ("/control/stop", "/control/prepare-start",
+                                                               "/control/start-live"):
                 self.send_error(404)
                 return
             if self.path == "/control/stop":
-                create_stop_file()
+                cancel_live_entries()
+            elif self.path == "/control/start-live":
+                start_live_trading()
             else:
                 record_start_intent()
             rebuild = state.get("rebuild")
